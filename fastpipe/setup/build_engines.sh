@@ -1,7 +1,8 @@
 #!/bin/bash
 # (WSL) Build TensorRT engines with FP16 I/O, a batch profile, and per-layer profiles for inspection.
+# MODELS=<folder with the ONNX files> and ENGINES=<folder for the engines> replace the paths below.
 set -e
-M=/mnt/e/bench/models/cpp
+M=${MODELS:-/mnt/e/bench/models/cpp}
 E=${ENGINES:-/root/fastpipe/engines}
 TRT=/usr/src/tensorrt/bin/trtexec
 mkdir -p $E
@@ -18,8 +19,8 @@ build() {   # name onnx input item min opt max flags...
     || { tail -20 $E/$name.log; return 1; }
   grep -E "Throughput|GPU Compute Time: min" $E/$name.log
 }
-REC_IN=$(python3 - <<'P' 2>/dev/null || echo input.1
-import onnx; print(onnx.load("/mnt/e/bench/models/cpp/rec_r50.onnx").graph.input[0].name)
+REC_IN=$(python3 - "$M/rec_r50.onnx" <<'P' 2>/dev/null || echo input.1
+import onnx, sys; print(onnx.load(sys.argv[1]).graph.input[0].name)
 P
 )
 # Each recogniser's match thresholds, read by fastpipe from <engine>.thr. Cosine scores differ between models: these

@@ -37,7 +37,8 @@ This folder holds the pipeline and what it needs to run, nothing else.
 | `ARCHITECTURE.md` | Design and kernel details |
 
 The camera page, benchmarks, evaluators, test clips and every measuring or checking script are in
-[`../fastpipe-dev/`](../fastpipe-dev/README.md).
+[`../fastpipe-dev/`](../fastpipe-dev/README.md). The Docker image, its health check and the notes on keeping the
+service running are in [`../fastpipe-deploy/`](../fastpipe-deploy/README.md).
 
 ## Build and run
 

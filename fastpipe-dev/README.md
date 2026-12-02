@@ -10,6 +10,7 @@ itself is in [`../fastpipe/`](../fastpipe/README.md) and does not depend on anyt
 | `benchmarks/models/results/` | Raw result files behind the tables |
 | `benchmarks/models/eval/` | The evaluators, with the batch files that ran them in `eval/run/` |
 | `live/` | Camera page: browser page and bridge for real cameras, zones and naming ([live/README.md](live/README.md)) |
+| `live/API.md` | The service's endpoints and data formats, health probes included |
 | `tools/bench/` | Stress runs and profiling |
 | `tools/check/` | Checks against a reference: embeddings, boxes, tracker, match scores |
 | `tools/clips/` | Make the test clips with FFmpeg |
@@ -17,3 +18,6 @@ itself is in [`../fastpipe/`](../fastpipe/README.md) and does not depend on anyt
 | `tools/exp/` | Run one experiment on the remote GPU machine under a lock |
 
 Every script is listed with its purpose in [tools/README.md](tools/README.md).
+
+To run the pipeline and the bridge as a container with a health check, see
+[`../fastpipe-deploy/`](../fastpipe-deploy/README.md).

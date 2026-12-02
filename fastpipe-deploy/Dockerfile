@@ -1,0 +1,93 @@
+# syntax=docker/dockerfile:1
+# fastpipe and its bridge in one image. Build from the project root:
+#   docker build -f fastpipe-deploy/Dockerfile -t fastpipe:local .
+# Not yet built or run anywhere: see "Tested and not tested" in README.md.
+#
+# The versions follow the machine the pipeline was measured on: Ubuntu 24.04, CUDA 12.6, TensorRT 10.16.
+ARG CUDA_VERSION=12.6.3
+ARG UBUNTU_VERSION=24.04
+# The TensorRT packages in NVIDIA's apt repository, as in fastpipe/setup/wsl_trt_install.sh.
+ARG TRT_VERSION=10.16.1.11-1+cuda12.9
+# "base" holds the CUDA runtime library and nothing else. Use "runtime" if a library turns out to be missing.
+ARG RUNTIME_FLAVOR=base
+
+# ------------------------------------------------------------------------------------------------ build stage
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
+ARG TRT_VERSION
+ARG DEBIAN_FRONTEND=noninteractive
+# NVIDIA's repository also carries builds for newer CUDA versions, which apt would prefer: pin the one we want.
+RUN printf 'Package: libnvinfer* libnvonnxparsers*\nPin: version %s\nPin-Priority: 1001\n' "${TRT_VERSION}" \
+      > /etc/apt/preferences.d/tensorrt \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential cmake pkg-config \
+      libavformat-dev libavcodec-dev libavutil-dev \
+      libnvinfer10 libnvinfer-headers-dev libnvinfer-safe-headers-dev \
+ && rm -rf /var/lib/apt/lists/*
+# CMake looks for libnvinfer.so. That name comes with libnvinfer-dev, which also unpacks 6 GB of static libraries;
+# a link to the shared library is all the build needs.
+RUN ln -s libnvinfer.so.10 /usr/lib/x86_64-linux-gnu/libnvinfer.so \
+ && { test -e /usr/lib/x86_64-linux-gnu/libnvinfer.so || { echo "libnvinfer.so.10 is not where it was expected" >&2; exit 1; }; }
+WORKDIR /src/fastpipe
+COPY fastpipe/CMakeLists.txt ./
+COPY fastpipe/src ./src
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build build -j "$(nproc)"
+
+# ---------------------------------------------------------------------------------------------- runtime stage
+# Holds: the CUDA runtime library, the TensorRT libraries, trtexec (the entrypoint builds engines with it: engines are
+# tied to the GPU and the TensorRT version, so they cannot be shipped in the image), FFmpeg's decoder libraries,
+# Python for the bridge, tini, the fastpipe binary, the bridge and its page. No compiler, no headers, no models.
+FROM nvidia/cuda:${CUDA_VERSION}-${RUNTIME_FLAVOR}-ubuntu${UBUNTU_VERSION} AS runtime
+ARG TRT_VERSION
+ARG DEBIAN_FRONTEND=noninteractive
+RUN printf 'Package: libnvinfer* libnvonnxparsers*\nPin: version %s\nPin-Priority: 1001\n' "${TRT_VERSION}" \
+      > /etc/apt/preferences.d/tensorrt \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      python3 tini \
+      libavformat60 libavcodec60 libavutil58 \
+      libnvinfer10 libnvinfer-plugin10 libnvonnxparsers10 libnvinfer-bin \
+ && rm -rf /var/lib/apt/lists/* \
+ && test -x /usr/src/tensorrt/bin/trtexec
+
+# The service does not need root. The engines folder is the user's, so a new named volume mounted there is too.
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin fastpipe \
+ && mkdir -p /opt/fastpipe/engines /models /clips \
+ && chown fastpipe:fastpipe /opt/fastpipe/engines
+
+COPY --from=build /src/fastpipe/build/fastpipe /opt/fastpipe/build/fastpipe
+COPY fastpipe/setup/build_engines.sh /opt/fastpipe/setup/build_engines.sh
+COPY fastpipe-dev/live/bridge.py fastpipe-dev/live/index.html /opt/fastpipe-dev/live/
+COPY fastpipe-deploy/entrypoint.sh fastpipe-deploy/healthcheck.py /opt/fastpipe-deploy/
+# A separate chmod, not COPY --chmod: that flag needs BuildKit, and this file should also build with Docker's older
+# builder (the one a plain docker.io install has, without the buildx plugin).
+RUN chmod 755 /opt/fastpipe/setup/build_engines.sh /opt/fastpipe-deploy/entrypoint.sh /opt/fastpipe-deploy/healthcheck.py
+
+# Stop the build if the binary or trtexec would not find a library at run time. libcuda.so.1 is the driver's own
+# library: the NVIDIA Container Toolkit adds it when the container starts, so it is expected to be absent here.
+RUN for f in /opt/fastpipe/build/fastpipe /usr/src/tensorrt/bin/trtexec /usr/lib/x86_64-linux-gnu/libnvinfer.so.10; do \
+      if ldd "$f" | grep "not found" | grep -v "libcuda\.so\.1"; then \
+        echo "$f: libraries missing; build with --build-arg RUNTIME_FLAVOR=runtime" >&2; exit 1; \
+      fi; \
+    done
+
+# compute: CUDA and TensorRT. utility: nvidia-smi, used by /readyz. video: NVDEC (libnvcuvid), which the nvidia/cuda
+# images leave out by default.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    FP_HOST=0.0.0.0 \
+    FP_PORT=8765 \
+    FP_BIN=/opt/fastpipe/build/fastpipe \
+    FP_ENGINES=/opt/fastpipe/engines \
+    FP_MODELS=/models \
+    FP_CLIPS=/clips
+
+USER fastpipe
+WORKDIR /opt/fastpipe
+EXPOSE 8765
+# start-period covers the first engine build, when nothing listens yet. The build time is an estimate, not a measurement.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15m --retries=3 \
+  CMD ["python3", "/opt/fastpipe-deploy/healthcheck.py"]
+# tini is process 1: it passes SIGTERM on, so "docker stop" ends the bridge at once.
+ENTRYPOINT ["/usr/bin/tini", "--", "/bin/bash", "/opt/fastpipe-deploy/entrypoint.sh"]

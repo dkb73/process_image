@@ -1,0 +1,2 @@
+- [GitHub publishing](github-publishing.md) — fastpipe and fastpipe-dev go to public repo patelchaitany/process_image by branch + PR; what must stay out
+- [Folders, not loose files](folders-not-loose-files.md) — fastpipe/ is main code only; everything else in fastpipe-dev/, grouped by purpose with an index
