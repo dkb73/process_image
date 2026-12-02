@@ -1,0 +1,62 @@
+# Project knowledge for Claude
+
+Claude Code loads this file when it works in this repository. It holds what is not obvious from the code. The notes
+it was built from are in `.claude/memory/`.
+
+## What is where
+
+| Path | Content |
+|---|---|
+| `src/`, `client/`, `docs/`, `proto/` (repository root) | The original Triton-based pipeline. The fastpipe work does not touch it |
+| `fastpipe/` | The GPU-resident pipeline (C++17, CUDA, TensorRT). Main code only |
+| `fastpipe-dev/` | Everything around it: the service bridge and camera page (`live/`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
+| `fastpipe-deploy/` | Running it as a service: Docker files, health check, notes on supervision |
+
+## Rules the owner set
+
+1. **`fastpipe/` holds only the pipeline**: `src/`, `CMakeLists.txt`, `setup/` and its two docs. No benchmarks,
+   evaluators, test scripts or camera page there.
+2. **Folders, not loose files.** Put each new file in a folder named for its purpose and keep the indexes current:
+   `fastpipe/README.md`, `fastpipe-dev/README.md`, `fastpipe-dev/tools/README.md`, `fastpipe-deploy/README.md`, and
+   the file table at the end of `fastpipe-dev/benchmarks/models/RESULTS.md`.
+3. **This repository is public.** Never commit machine addresses, ssh users or host keys
+   (`fastpipe-dev/live/local.env`, `fastpipe-dev/live/laptop_known_hosts`), pictures or clips that show faces, model
+   weight files, or `.env` files.
+4. **Changes go in by branch and pull request.** Do not push to `main` and do not merge unless asked.
+5. **Docs are plain and short.** Lead with the result, and say what was not tested.
+
+## Facts to know before changing things
+
+- **Recogniser:** EdgeFace-S is the default. ArcFace R50, EdgeFace-Base and MobileFaceNet are selectable with `--rec`.
+  Each recogniser engine has a `.thr` file with its own match thresholds; cosine scores are not comparable between
+  models (`fastpipe/setup/build_engines.sh` writes them, `load_thresholds` in `fastpipe/src/main.cpp` reads them).
+- **What EdgeFace-S buys and costs:** 40 dense 720p cameras at 35% GPU against 94% with ArcFace R50, and it still
+  passes at 64. At the same false-match rate it re-matches the same face less often (28% against 42% one second
+  apart on the test clips). Numbers and method: `fastpipe-dev/benchmarks/models/RESULTS.md`.
+- **Matching in the pipeline is far below test-set accuracy for every model.** Faces are cut out by their box with no
+  landmark alignment, most faces in the test clips are under 32 px wide, and a failed re-check clears the name.
+- **Detector:** YOLOv8n-face at 640x384. It misses faces wider than about 400 px of a 720p frame; `--det-zoom` works
+  around that for close-up cameras.
+- **Licences:** none of the model weights can go into a commercial product as they are (YOLOv8n-face is AGPL-3.0,
+  EdgeFace is CC BY-NC-SA 4.0, the InsightFace weights are non-commercial).
+- **The service** is `fastpipe-dev/live/bridge.py` over `fastpipe --live`: one session at a time, up to 4 cameras, no
+  login. Its endpoints, data formats and the `/healthz` and `/readyz` probes are in `fastpipe-dev/live/API.md`.
+- **Docker:** `fastpipe-deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
+  662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.
+  Docker restarts a crashed container but not an unhealthy one; `fastpipe-deploy/SUPERVISION.md` compares the ways
+  to fix that. `fastpipe-deploy/README.md` says what has and has not been tested.
+- **Test machine:** a Windows 11 laptop with an RTX 3060 Laptop GPU (6 GB), running WSL2 Ubuntu 24.04 with CUDA 12.6
+  and TensorRT 10.16. Scripts in `fastpipe/setup` and `fastpipe-dev/tools` carry its paths (`E:\bench`,
+  `/root/fastpipe`).
+
+## Working on the test machine: what went wrong before
+
+- Long commands over ssh get cut off. Start them detached, write to a log file, and poll the log.
+- WSL is killed with a kernel panic ("fatal machine check") when Windows cannot give it memory. On the test laptop
+  that happens early, because its C: drive is full and the paging file cannot grow. Seen from ssh, the error mentions
+  a deleted network name. Keep the Linux file cache small during heavy disk work (`echo 1 > /proc/sys/vm/drop_caches`
+  in a loop), compile with few parallel jobs, and run evaluations one model per process.
+- WSL shuts down when no `wsl.exe` session is attached, and a process started from a session dies with it. Start long
+  jobs with `systemd-run` and keep one session open.
+- One GPU: run one measurement at a time, or the timings mean nothing.
+- TensorRT engines are tied to the GPU and the TensorRT version. Build them on the machine that runs them.

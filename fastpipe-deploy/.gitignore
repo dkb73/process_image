@@ -1,0 +1,2 @@
+# your own settings for docker compose (FP_MODELS_DIR, FP_PUBLISH, ...)
+.env

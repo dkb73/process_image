@@ -11,7 +11,7 @@ The project ships two runtimes:
 
 A **Streamlit client** (`client/app.py`) provides a UI for face registration and session management against the gRPC service.
 
-**Many cameras on one GPU:** [`fastpipe/`](fastpipe/README.md) is a second implementation that keeps every frame on the GPU (C++/CUDA/TensorRT, no Triton): 40 dense 720p cameras on a 6 GB laptop GPU at 35% load, with zones per camera. That folder holds only the pipeline; the browser camera page, benchmarks, evaluators and test scripts are in [`fastpipe-dev/`](fastpipe-dev/README.md).
+**Many cameras on one GPU:** [`fastpipe/`](fastpipe/README.md) is a second implementation that keeps every frame on the GPU (C++/CUDA/TensorRT, no Triton): 40 dense 720p cameras on a 6 GB laptop GPU at 35% load, with zones per camera. That folder holds only the pipeline; the browser camera page, benchmarks, evaluators and test scripts are in [`fastpipe-dev/`](fastpipe-dev/README.md). The service's endpoints and data formats are in [`fastpipe-dev/live/API.md`](fastpipe-dev/live/API.md), and the Docker files, health check and supervision notes in [`fastpipe-deploy/`](fastpipe-deploy/README.md).
 
 **GPU cluster runbook:** For a full copy-paste setup on Ubuntu 24.04 with NVIDIA T4 (GPU verify → `setup.sh` → Docker/Triton → model download → build → enroll → run), use [`commands.md`](commands.md).
 
