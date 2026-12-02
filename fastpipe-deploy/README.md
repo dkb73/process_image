@@ -5,8 +5,9 @@ NVIDIA GPU, with a health check.
 
 **Status: built and run on one GPU machine** (3 December 2026): a Windows 11 laptop with an RTX 3060 Laptop GPU,
 WSL2 Ubuntu 24.04, Docker Engine 29.1.3 and NVIDIA Container Toolkit 1.19.0. The image is 662 MB. The container built
-its engines, decoded video on the GPU and returned results for a two-camera session, and both probes behaved as
-described. What was and was not covered is under [Tested and not tested](#tested-and-not-tested).
+its engines, decoded video on the GPU and returned results for a two-camera session of pushed video and for sessions
+of 3 and 16 IP cameras read over RTSP, and both probes behaved as described. What was and was not covered is under
+[Tested and not tested](#tested-and-not-tested).
 
 ## Files
 
@@ -119,6 +120,7 @@ same names with `-e` (and the two folders with `-v`, as in the command above).
 | `FP_REC` | `rec_edgeface_s_fp16.plan` | Recogniser engine. The engine is built from the ONNX file of the same name: `rec_r50_fp16.plan` from `rec_r50.onnx`, `rec_r50_int8.plan` from `rec_r50_int8.onnx` |
 | `FP_PUBLISH` | `127.0.0.1:8765` | Host address and port the service is published on |
 | `FP_SELFCHECK` | `0` | `1`: load both engines once at start-up before reporting ready. Adds about 7 seconds |
+| `FP_MAX_CAMS` | `16` | Most cameras one session may ask for, at most 64 |
 
 The bridge reads more variables (timings of the readiness rules, folders). They are listed in
 [`../fastpipe-dev/live/README.md`](../fastpipe-dev/live/README.md) and can be added under `environment:`.
@@ -184,6 +186,13 @@ address only.
 Inside the container the bridge listens on all interfaces (`FP_HOST=0.0.0.0`), which is what lets Docker forward the
 port. Outside a container the default is still loopback.
 
+## IP cameras
+
+The container connects to IP cameras itself (RTSP over TCP), so each camera's address must be reachable from inside
+it. On Docker's default network that covers cameras on the host's network. A camera served by the host itself is at
+the Docker gateway address (`docker network inspect bridge`), not at `127.0.0.1`. Nothing needs publishing for this:
+the connections go out.
+
 ## How the image is put together
 
 - **Base images:** `nvidia/cuda:12.6.3-devel-ubuntu24.04` to build, `nvidia/cuda:12.6.3-base-ubuntu24.04` to run. This
@@ -226,6 +235,10 @@ be added to the project root.
 | `fastpipe` killed during a session | `/readyz` went from 200 to 503 (`session` `exited`, exit code -9), the client received `stopped`, and `/readyz` returned to 200 when the client left. The container was not restarted |
 | The container's main process killed | Docker restarted the container (restart count 1). `/readyz` answered 200 again after 12.6 seconds, with the engines reused from the volume |
 | Docker's own health state | `healthy` after the first start and after the restart |
+| Image rebuilt with IP camera input | 662 MB as before. Started with the engines kept in the volume: `healthy` after 15 seconds |
+| 3 IP cameras outside the container (720p H.264, 1080p H.265, one attached 8 seconds in), with zones and a name | Each online about 1 second after it was asked for; 29.9 results per second per camera; `/readyz` 200 with the three cameras listed; `/presence` gave one record per camera, zone and second, and the name in 10 of them |
+| 16 IP cameras (720p H.264, 30 fps) | 29.7 results per second on every camera for 25 seconds; `/readyz` 200; container `healthy`, restart count 0 afterwards |
+| The page with two IP cameras | Boxes, zones and the camera's size, frame rate and codec shown; no browser error |
 
 The one zone value that did not match is a face whose centre lies on a zone edge. The likely reason is that the test
 client rounds it to the other side; this was not verified.
@@ -249,6 +262,9 @@ client rounds it to the other side; this was not verified.
   probe was made to fail three times in a row here.
 - **The GPU disappearing, a reboot of the machine, and a missing TensorRT mount** on the real image.
 - **A reverse proxy**, and listening on a network address other than the host's loopback.
+- **A real IP camera.** The cameras were recorded clips served over RTSP by `fastpipe-dev/live/test/rtsp_server.py`
+  on the same machine. More than 16 cameras were measured outside the container only
+  ([results](../fastpipe-dev/live/README.md#ip-cameras-what-was-measured)).
 - **Podman and the Quadlet file** in `SUPERVISION.md`.
 
 ## Notes from the test machine

@@ -37,6 +37,9 @@ public:
     int acquire_next(int64_t after, int64_t& fid, double& t_arr, double& t_cap);     // fifo: oldest queued frame
     // readiness without pinning: newest (latest) / oldest queued (fifo) frame id after `after`, and its capture time
     int64_t peek(int64_t after, double& t_cap);
+    // Zero-copy rings: a camera changed its frame size. Queued frames are dropped; once no frame is being written
+    // or used the ring takes the new size and this returns true. False = try again with the next frame.
+    bool resize_if_idle(int w, int h);
     int queued();
     void release(int s);
     void addref(int s);
@@ -66,6 +69,14 @@ private:
     bool fifo_ = false, zero_copy_ = false;
 };
 
+// What a network camera is doing. Reported once per change (DecodedSink::on_camera).
+struct CamStatus {
+    enum State { Connecting, Online, Offline } state = Offline;
+    int w = 0, h = 0;
+    double fps = 0;
+    std::string codec, detail;
+};
+
 class VideoDecoder {
 public:
     VideoDecoder(const std::string& path, AVBufferRef* hw_device);
@@ -78,7 +89,13 @@ public:
     // Live: waits up to 100 ms for data and returns null if no complete frame arrived yet.
     AVFrame* next();
     bool live() const { return fd_ >= 0; }
-    bool eof() const { return eof_; }
+    bool eof() const { return eof_ && !net_ && !url_changed_; }
+    // Live camera read from a network address (rtsp://...) instead of its pipe; "" goes back to the pipe. Callable
+    // from any thread; the next next() applies it. The decoder takes the stream's own codec, size and frame rate,
+    // numbers the frames itself, and connects again by itself (1, 2, 4 ... 10 s apart) when the stream stops.
+    void set_url(const std::string& url);
+    void abort() { abort_ = true; }                 // a network read in progress returns at once (shutdown)
+    bool take_status(CamStatus& out);               // true once after each change of a network camera's state
     int64_t seq() const { return seq_; }            // live: frame number of the frame next() just returned
     double t_arrival() const { return t_arr_; }     // live: when that frame's last byte arrived
     double fps() const { return fps_; }
@@ -103,10 +120,35 @@ private:
     size_t have_ = 0;
     int64_t seq_ = -1;
     double t_arr_ = 0;
+    // live source read from a network address
+    AVFrame* next_net();
+    bool net_open();
+    void net_close(const std::string& why);
+    void set_status(CamStatus::State s, const std::string& detail);
+    static int interrupt_cb(void* self);
+    AVBufferRef* hw_ = nullptr;
+    AVCodecContext* ncc_ = nullptr;     // decoder of the network stream (cc_ stays the pipe's H.264 decoder)
+    std::mutex url_m_;
+    std::string url_next_;              // set_url() argument not applied yet
+    std::atomic<bool> url_changed_{false}, abort_{false};
+    std::string url_, codec_;
+    bool net_ = false, announced_ = false, st_new_ = false;
+    CamStatus st_;
+    double io_deadline_ = 0, t_retry_ = 0, retry_s_ = 1, t_first_ = 0;
+    int64_t net_seq_ = -1;
+    int since_open_ = 0, rejected_ = 0;
+    // frame rate measured on this address (0 = the stream's stated rate is used)
+    double t_meas_ = 0, fps_fix_ = 0;
+    int n_meas_ = 0;
+    bool measured_ = false;
 };
 
+struct CamSource;
 struct DecodedSink {
     virtual void on_frame() = 0;   // wake-up hint for the scheduler
+    virtual void on_camera(int /*cam*/, const CamStatus&) {}       // a network camera connected or dropped
+    // A live camera's frames changed size or rate. True = the ring now has that size and the frame may be queued.
+    virtual bool on_format(CamSource*, int /*w*/, int /*h*/, double /*fps*/) { return true; }
     virtual ~DecodedSink() = default;
 };
 
@@ -118,6 +160,7 @@ struct CamSource {
     FrameRing ring;
     double next_due = 0;      // capture time of the next frame (real-time schedule)
     double period = 0.1;
+    double fps_set = 0;       // live: the frame rate period and ratio were last set for
     int64_t fid = -1;
 };
 

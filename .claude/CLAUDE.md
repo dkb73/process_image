@@ -39,8 +39,14 @@ it was built from are in `.claude/memory/`.
   around that for close-up cameras.
 - **Licences:** none of the model weights can go into a commercial product as they are (YOLOv8n-face is AGPL-3.0,
   EdgeFace is CC BY-NC-SA 4.0, the InsightFace weights are non-commercial).
-- **The service** is `fastpipe-dev/live/bridge.py` over `fastpipe --live`: one session at a time, up to 4 cameras, no
-  login. Its endpoints, data formats and the `/healthz` and `/readyz` probes are in `fastpipe-dev/live/API.md`.
+- **The service** is `fastpipe-dev/live/bridge.py` over `fastpipe --live`: one session at a time, up to 16 cameras
+  (`FP_MAX_CAMS`, at most 64), no login. A camera is an IP camera read over RTSP by the pipeline itself (H.264 or
+  H.265, its own size, reconnects by itself) or video pushed by a browser. `GET /presence` gives one record per
+  camera, zone and second (`fastpipe-dev/live/presence.py`). The session ends when the WebSocket that started it
+  closes. Endpoints, data formats and the `/healthz` and `/readyz` probes are in `fastpipe-dev/live/API.md`.
+- **IP cameras were tested only with a stand-in RTSP server** (`fastpipe-dev/live/test/rtsp_server.py`), never with a
+  real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. The table is in
+  `fastpipe-dev/live/README.md`.
 - **Docker:** `fastpipe-deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
   662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.
   Docker restarts a crashed container but not an unhealthy one; `fastpipe-deploy/SUPERVISION.md` compares the ways

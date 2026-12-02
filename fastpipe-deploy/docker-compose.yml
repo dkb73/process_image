@@ -29,6 +29,8 @@ services:
     environment:
       FP_REC: ${FP_REC:-rec_edgeface_s_fp16.plan}
       FP_SELFCHECK: ${FP_SELFCHECK:-0}
+      # Most cameras one session may ask for (at most 64).
+      FP_MAX_CAMS: ${FP_MAX_CAMS:-16}
       # compute: CUDA and TensorRT. utility: nvidia-smi. video: NVDEC, which decodes the cameras.
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
     volumes:

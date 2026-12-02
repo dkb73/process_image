@@ -2,21 +2,28 @@
 """Bridge between the browser test page and the GPU pipeline (runs in WSL next to fastpipe; standard library only).
 
 Browser --WebSocket--> bridge --one pipe per camera--> fastpipe --stdout JSON lines--> bridge --WebSocket--> browser
+IP camera --RTSP--> fastpipe (the bridge only passes the address on)
 
   GET /            the test page (index.html)
   GET /clips       JSON list of test clips on the laptop
   GET /clip/<name> one test clip (byte ranges supported)
   GET /ws          WebSocket
-      text   {"op":"start","cams":N,"zoom":0.5} | {"op":"zones","cam":i,"zones":[{"id":1,"pts":[[x,y],...]}]}
-             {"op":"enroll","cam":i,"track":t,"label":l} | {"op":"stop"}
-      binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B)
+      text   {"op":"start","cams":N,"zoom":0.5} | {"op":"start","sources":[null,"rtsp://...",{"url":"rtsp://...","id":"gate"}]}
+             {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach an IP camera while running
+             {"op":"zones","cam":i,"zones":[{"id":1,"pts":[[x,y],...]}]}
+             {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
+      binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B), for cameras with no address
       back   fastpipe's result and event lines, unchanged, plus {"event":"log"|"stopped"|"error",...}
+  GET /presence    who is in each camera and zone, one record per second (presence.py has the rules):
+                   [{"CamID":"0","ZoneID":"1","Time_stamp":"2026-12-03T10:15:42Z","Users":["Asha"],"Unknown":2},...]
+                   ?since=<unix seconds> for every second from then on (default: the newest finished second),
+                   ?cam=<CamID> and ?zone=<ZoneID> to filter
   GET /healthz     liveness: 200 while the bridge answers. No GPU call
   GET /readyz      readiness: 200 when a session can run (binary, engines, thresholds, GPU, running session), else 503.
                    The JSON body lists every check. The rules are above readiness() below.
 
 Environment: FP_PORT, FP_HOST (address to listen on, default loopback), FP_BIN, FP_ENGINES, FP_REC, FP_CLIPS, FP_PIPES,
-FP_START_GRACE_S, FP_STALL_S, FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S.
+FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64), FP_START_GRACE_S, FP_STALL_S, FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S.
 The bridge has no login: whoever can reach the port can run the pipeline and read the probes.
 """
 import base64
@@ -30,7 +37,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from presence import Presence
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("FP_PORT", "8765"))
@@ -41,7 +51,7 @@ DET = "det_r384_fp16.plan"                                      # detector engin
 REC = os.environ.get("FP_REC", "rec_edgeface_s_fp16.plan")      # recogniser engine; its .thr file sets the match threshold
 CLIPS = os.environ.get("FP_CLIPS", "/mnt/e/bench")
 PIPES = os.environ.get("FP_PIPES", "/tmp/fplive")               # folder for the camera pipes
-MAX_CAMS = 4
+MAX_CAMS = max(1, min(64, int(os.environ.get("FP_MAX_CAMS", "16"))))   # camera slots one session may ask for
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # readiness (GET /readyz); the rules are above readiness()
 START_GRACE_S = float(os.environ.get("FP_START_GRACE_S", "60"))     # a new session may take this long to report ready
@@ -52,10 +62,31 @@ GPU_TIMEOUT_S = float(os.environ.get("FP_GPU_TIMEOUT_S", "5"))      # nvidia-smi
 SELFCHECK = os.environ.get("FP_SELFCHECK", "0") not in ("", "0")    # load the engines once when the bridge starts
 SELFCHECK_TIMEOUT_S = float(os.environ.get("FP_SELFCHECK_TIMEOUT_S", "120"))
 T_BOOT = time.monotonic()
+presence = Presence()       # per-second summary of the current session's results, for GET /presence
 
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+def camera_url(u):
+    """A network camera address fit to hand to the pipeline, or ValueError. Only rtsp:// and rtsps://, and no blanks
+    or control characters: the address travels to fastpipe on one control line."""
+    if not isinstance(u, str) or not re.fullmatch(r"rtsps?://[\x21-\x7e]{1,480}", u):
+        raise ValueError("a camera address must look like rtsp://user:password@host:554/path, with no blanks")
+    return u
+
+
+def camera_source(s):
+    """One entry of start's "sources": None (frames are pushed), an address, or {"url":..., "id":...}."""
+    if s is None:
+        return None
+    if isinstance(s, dict):
+        cid = s.get("id")
+        if cid is not None and not (isinstance(cid, str) and re.fullmatch(r"[\x20-\x7e]{1,64}", cid)):
+            raise ValueError("a camera id is 1 to 64 plain characters")
+        return None if s.get("url") is None and cid is None else {"url": s.get("url") and camera_url(s["url"]), "id": cid}
+    return {"url": camera_url(s), "id": None}
 
 
 def fastpipe_args(pipes, cams, zoom):
@@ -76,9 +107,22 @@ def fastpipe_args(pipes, cams, zoom):
 class Session:
     """One running fastpipe process and its camera pipes. Only one exists at a time (one GPU)."""
 
-    def __init__(self, cams, send, zoom=1.0):
+    def __init__(self, cams, send, zoom=1.0, sources=None):
         self.cams = cams
         self.send = send            # send(text) to the browser
+        # per camera slot: its network address (None = frames are pushed over the WebSocket), the id to report it
+        # under, and the last state fastpipe reported for a network camera
+        self.urls = [None] * cams
+        self.ids = [str(i) for i in range(cams)]
+        self.net = [None] * cams
+        self.t_net = None           # since when at least one network camera has been online
+        for i, s in enumerate(sources or []):
+            if s:
+                self.urls[i] = s["url"]
+                self.ids[i] = s["id"] or str(i)
+        presence.reset()            # a new session: its seconds start empty
+        for i, cid in enumerate(self.ids):
+            presence.set_camera(i, cid)
         self.alive = True
         self.ready = False
         # for GET /readyz (monotonic seconds)
@@ -115,10 +159,16 @@ class Session:
                 for i in range(self.cams):
                     threading.Thread(target=self._writer, args=(i,), daemon=True).start()
                 self.ready = True
+                for i, u in enumerate(self.urls):       # the network cameras this session was started with
+                    if u:
+                        self.control(f"C {i} {u}")
+            elif line.startswith('{"event":"camera"'):
+                self._camera_event(line)
             elif line.startswith('{"cam"'):     # a result line: the pipeline is answering
                 self.t_out = time.monotonic()
                 self.results_out += 1
                 self.t_wait = None
+                presence.feed(line, time.time())
             self.send(line)
         code = self.proc.wait()
         log("fastpipe exited", code)
@@ -132,6 +182,40 @@ class Session:
             if line:
                 log("[fastpipe]", line)
                 self.send(json.dumps({"event": "log", "line": line[:300]}))
+
+    def _camera_event(self, line):
+        """fastpipe says a network camera is connecting, online or offline."""
+        try:
+            m = json.loads(line)
+            i = int(m["cam"])
+        except (ValueError, KeyError, TypeError):
+            return
+        if not 0 <= i < self.cams:
+            return
+        self.net[i] = {k: m.get(k) for k in ("state", "w", "h", "fps", "codec", "detail")}
+        self._net_clock()
+        log(f"camera {i} {m.get('state')} {m.get('detail') or ''}".rstrip())
+
+    def _net_clock(self):
+        online = any(c and c["state"] == "online" for c in self.net)
+        if not online:
+            self.t_net = None
+        elif self.t_net is None:
+            self.t_net = time.monotonic()
+
+    def camera(self, i, url, cam_id=None):
+        """Attach a network camera to slot i, or detach it (url None): the slot takes pushed frames again."""
+        if not 0 <= i < self.cams:
+            raise ValueError(f"this session has camera slots 0 to {self.cams - 1}")
+        self.urls[i] = url
+        if cam_id:
+            self.ids[i] = cam_id
+            presence.set_camera(i, cam_id)
+        if url is None:
+            self.net[i] = None
+            self._net_clock()
+        if self.ready:          # before that, the ready handler sends every address
+            self.control(f"C {i} {url or '-'}")
 
     def _writer(self, i):
         try:
@@ -147,7 +231,7 @@ class Session:
                 log("camera pipe", i, "closed:", e)
 
     def frame(self, cam, seq, data):
-        if self.ready and 0 <= cam < self.cams:
+        if self.ready and 0 <= cam < self.cams and self.urls[cam] is None:
             now = time.monotonic()
             if self.t_wait is None or now - self.t_in > INPUT_GAP_S:
                 self.t_wait = now       # first frame since the last result, or the input resumed after a pause
@@ -412,6 +496,10 @@ def check_session(now):
     r = {"ok": True, "state": "running", "detail": "", "cams": s.cams, "age_s": round(now - s.t_start, 1),
          "frames_in": s.frames_in, "results_out": s.results_out,
          "last_result_age_s": None if s.t_out is None else round(now - s.t_out, 1), "unanswered_s": 0.0}
+    # network cameras, without their addresses (those may carry passwords). An offline camera does not fail the probe:
+    # restarting the service would not bring a camera back.
+    r["cameras"] = [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or {"state": "connecting"}))
+                    for i, u in enumerate(s.urls) if u]
     code = s.proc.poll()
     t_wait = s.t_wait
     if code is not None:
@@ -424,9 +512,15 @@ def check_session(now):
         # how long frames have kept going in since the first one that no result followed
         waited = max(0.0, s.t_in - t_wait) if t_wait is not None else 0.0
         r["unanswered_s"] = round(waited, 1)
+        # a network camera that is online sends frames by itself: how long since it came online or the last result
+        t_net = s.t_net
+        quiet = now - max(s.t_out or 0.0, t_net) if t_net is not None else 0.0
         if waited > STALL_S:
             r.update(ok=False, state="stalled",
                      detail=f"frames went in for {waited:.0f} s and no result came back (limit {STALL_S:g} s)")
+        elif quiet > STALL_S:
+            r.update(ok=False, state="stalled", unanswered_s=round(quiet, 1),
+                     detail=f"a network camera is online and no result came back for {quiet:.0f} s (limit {STALL_S:g} s)")
         else:
             r["detail"] = "fastpipe is ready" if s.t_out is None else "results are arriving"
     return r
@@ -445,9 +539,11 @@ def check_session(now):
 #                   runs, and stays failed until the bridge restarts if that load failed.
 #   session         idle      no session is open: passes.
 #                   starting  fastpipe runs but has not reported ready: passes for FP_START_GRACE_S seconds (60).
-#                   running   fastpipe reported ready: passes. No frames going in is not a failure.
+#                   running   fastpipe reported ready: passes. No frames going in is not a failure, and neither is
+#                             a network camera that is offline (it is listed under "cameras").
 #                   stalled   frames kept going in for more than FP_STALL_S seconds (10) since the first frame that
 #                             no result followed: fails. A gap of more than 2 s between frames restarts that clock.
+#                             Also: a network camera is online and no result came back for FP_STALL_S seconds.
 #                   exited    fastpipe ended on its own while the session was open: fails until that session is
 #                             closed (the page sends stop or start, or disconnects).
 # The file checks are read from disk on every request. Only the GPU answer is cached.
@@ -534,9 +630,14 @@ class WS:
         self._send(1, s.encode())
 
 
+def valid_zones(msg):
+    """The zones of a zones command that have at least 3 corners (the others are ignored)."""
+    return [z for z in msg.get("zones", []) if len(z.get("pts", [])) >= 3][:255]
+
+
 def zones_line(msg):
     cam = int(msg["cam"])
-    zs = [z for z in msg.get("zones", []) if len(z.get("pts", [])) >= 3][:255]
+    zs = valid_zones(msg)
     out = ["Z", str(cam), str(len(zs))]
     for z in zs:
         pts = z["pts"][:256]
@@ -610,6 +711,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/readyz":
             r = readiness()
             return self._json(200 if r["ready"] else 503, r)
+        if path == "/presence":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                since = float(q["since"][0]) if "since" in q else None
+                if since is not None and not since == since:
+                    raise ValueError
+            except ValueError:
+                return self._json(400, {"error": "since is a number of seconds since 1970 (UTC)"})
+            return self._json(200, presence.records(since, q.get("cam", [None])[0], q.get("zone", [None])[0]))
         if path in ("/", "/index.html"):
             return self._file(os.path.join(HERE, "index.html"), "text/html; charset=utf-8")
         if path == "/clips":
@@ -668,11 +778,19 @@ class Handler(BaseHTTPRequestHandler):
                     stop_session("Another page started the pipeline, so this one was stopped.")
                     if SELFCHECK:       # one fastpipe at a time on the GPU: let the start-up self-check finish
                         selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
-                    cams = max(1, min(MAX_CAMS, int(msg.get("cams", 1))))
-                    zoom = max(0.2, min(1.0, float(msg.get("zoom", 1.0))))
                     try:
-                        mine = Session(cams, ws.send_text, zoom)
-                    except OSError as e:
+                        sources = msg.get("sources")
+                        if sources is not None:
+                            if not isinstance(sources, list):
+                                raise ValueError('"sources" is a list with one entry per camera')
+                            sources = [camera_source(s) for s in sources]
+                        cams = len(sources) if sources is not None else int(msg.get("cams", 1))
+                        if not 1 <= cams <= MAX_CAMS:
+                            raise ValueError(f"one session takes 1 to {MAX_CAMS} cameras, not {cams}")
+                        zoom = max(0.2, min(1.0, float(msg.get("zoom", 1.0))))
+                        mine = Session(cams, ws.send_text, zoom, sources)
+                    except (OSError, ValueError, TypeError) as e:
+                        mine = None
                         ws.send_text(json.dumps({"event": "error", "message": str(e)}))
                         continue
                     with session_lock:
@@ -681,10 +799,22 @@ class Handler(BaseHTTPRequestHandler):
                     stop_session()
                     mine = None
                     ws.send_text(json.dumps({"event": "stopped", "code": 0}))
+                elif what == "camera" and mine:
+                    try:
+                        url = msg.get("url")
+                        cid = (camera_source({"url": None, "id": msg.get("id")}) or {}).get("id")
+                        mine.camera(int(msg["cam"]), camera_url(url) if url is not None else None, cid)
+                    except (ValueError, KeyError, TypeError) as e:      # the session goes on; only this request failed
+                        ws.send_text(json.dumps({"event": "camera", "cam": msg.get("cam"), "state": "rejected",
+                                                 "detail": str(e)}))
                 elif what == "zones" and mine:
                     mine.control(zones_line(msg))
+                    presence.set_zones(int(msg["cam"]), [{"id": int(z["id"])} for z in valid_zones(msg)])
                 elif what == "enroll" and mine:
                     mine.control(f"E {int(msg['cam'])} {int(msg['track'])} {int(msg['label'])}")
+                    name = msg.get("name")
+                    if isinstance(name, str) and name.strip():      # the name GET /presence reports for this person
+                        presence.set_name(int(msg["label"]), name.strip()[:60])
         except (ConnectionError, OSError, ValueError, KeyError) as e:
             log("browser connection ended:", e)
         finally:

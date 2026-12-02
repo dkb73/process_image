@@ -298,16 +298,29 @@ arrives behind a 16-byte header `{'FPAU', bytes, frame number}` and goes straigh
 timestamp and becomes the frame id, so results can be matched to the sender's frames. One decoder thread per camera;
 capture time is arrival time.
 
+**Network cameras.** `C <cam> <rtsp address>` on stdin makes that camera's decoder thread read the camera itself
+(`VideoDecoder::next_net`: libavformat's RTSP client over TCP, then NVDEC through FFmpeg's CUDA hwaccel, H.264 or
+H.265); `C <cam> -` goes back to the pipe. The camera's own size and frame rate are taken: the frame ring is re-sized
+once it is idle (`FrameRing::resize_if_idle`), the zone image is redrawn at the new size, and a stated frame rate that
+is more than 20% off the measured one (8 s, starting 3 s after the first frame) is corrected. A stream that ends,
+fails or is silent for 5 s is closed and opened again after 1, 2, 4, 8, then every 10 s; frame numbers carry on.
+Every change is printed as `{"event":"camera","cam":N,"state":"online"|"offline",...}`.
+
+**Mixed frame sizes.** `DetBatch.lbf[]` holds one letterbox per frame, so K1 and K2 scale each frame of a batch by its
+own size, and the zone lookup uses each frame's own width as the row pitch. Cameras of different sizes share a batch.
+
 **Live output.** After a tick's graphs, K8 (`gather_rows_kernel`) packs the rows the tick delivered (up to 8 frames
 per camera: box, track id, name, zone) into one block and a single copy brings it to pinned host memory. The track
 thread prints one JSON line per frame on stdout. This is the only per-box data that leaves the GPU.
 
 **Control** (stdin lines): `Z <cam> <zones> {<label> <points> x y ...}` replaces a camera's zones, `E <cam> <track>
 <label>` stores that track's face as gallery row `<label>` (`enroll_kernel`: the embedding of the track's next
-recognition is L2-normalised into the gallery on the GPU and the track is named at once), `Q` stops.
+recognition is L2-normalised into the gallery on the GPU and the track is named at once), `C <cam> <address>`
+attaches a network camera, `Q` stops.
 
-**Test page.** `../fastpipe-dev/live/` holds a browser page, a bridge (WebSocket to pipes) and a launcher; see its
-`README.md`.
+**Service and test page.** `../fastpipe-dev/live/` holds the service over this interface (WebSocket, IP camera
+commands, a per-second presence summary), a browser page and the tools that tested network cameras; see its
+`README.md` for what was measured.
 
 ## 13. Recogniser and match thresholds
 

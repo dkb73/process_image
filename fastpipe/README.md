@@ -50,6 +50,11 @@ setup/build_engines.sh        # TensorRT FP16 engines and each recogniser's matc
 build/fastpipe --det engines/det_r384_fp16.plan --rec engines/rec_edgeface_s_fp16.plan --counts 16,32,40
 ```
 
+With `--live` it runs as the back end of a service: video comes in through one named pipe per camera or straight
+from IP cameras over RTSP (H.264 or H.265, each at its own size), and results go out as one JSON line per frame.
+16, 32 and 48 RTSP cameras at 720p 30 fps kept every frame on the test GPU; 64 lost about a fifth. The service, its
+API and those measurements are in [`../fastpipe-dev/live/`](../fastpipe-dev/live/README.md).
+
 The scripts in `setup/` carry the paths of the machine they were written on (`E:\bench` on Windows, `/root/fastpipe`
 in WSL); change them for yours.
 

@@ -468,12 +468,18 @@ void Pipeline::emit_live(DetCtx* c, double now) {
 }
 
 void Pipeline::set_zones(int cam, const std::vector<std::pair<int, std::vector<float>>>& zones) {
-    if (cam < 0 || cam >= (int)cams_.size() || !cams_[cam]->zone_mask) return;
-    Cam* c = cams_[cam].get();
+    if (cam < 0 || cam >= (int)cams_.size()) return;
+    std::lock_guard<std::mutex> g(zones_m_);
+    if (!cams_[cam]->zone_mask) return;
+    cams_[cam]->zone_def = zones;
+    draw_zones(cams_[cam].get());
+}
+
+void Pipeline::draw_zones(Cam* c) {
     const int w = c->src.ring.w(), h = c->src.ring.h();
     std::vector<uint8_t> m((size_t)w * h, 0);
     std::vector<float> xs;
-    for (auto& z : zones) {
+    for (auto& z : c->zone_def) {
         const std::vector<float>& p = z.second;
         const int np = (int)p.size() / 2;
         if (np < 3 || z.first < 1 || z.first > 255) continue;
@@ -493,6 +499,43 @@ void Pipeline::set_zones(int cam, const std::vector<std::pair<int, std::vector<f
         }
     }
     CK(cudaMemcpy(c->zone_mask, m.data(), m.size(), cudaMemcpyHostToDevice));
+}
+
+// A network camera connected, dropped or was detached: one event line.
+void Pipeline::on_camera(int cam, const CamStatus& st) {
+    static const char* names[] = {"connecting", "online", "offline"};
+    std::string detail;
+    for (char ch : st.detail) detail += (ch == '"' || ch == '\\' || (unsigned char)ch < 0x20) ? ' ' : ch;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "{\"event\":\"camera\",\"cam\":%d,\"state\":\"%s\",\"w\":%d,\"h\":%d,\"fps\":%.2f,"
+                  "\"codec\":\"%s\",\"detail\":\"%.300s\"}\n", cam, names[st.state], st.w, st.h, st.fps, st.codec.c_str(),
+                  detail.c_str());
+    put_line(buf);
+}
+
+// A live camera's frames have another size or rate than its ring was set up for. Called on that camera's decode
+// thread before the frame is queued. The size changes only once no frame of the old size is queued or in a tick, so
+// nothing on the GPU still reads the old zone mask; until then the camera's frames are dropped (a few ticks).
+bool Pipeline::on_format(CamSource* src, int w, int h, double fps) {
+    Cam* cam = cams_[src->id].get();
+    if (w != src->ring.w() || h != src->ring.h()) {
+        if (!cfg_.unified || w < 64 || h < 64 || w > 8192 || h > 8192 || (w & 1) || (h & 1)) {
+            static std::atomic<int> said{0};
+            if (said++ < 8) std::fprintf(stderr, "[live] camera %d sends %dx%d: not supported, frames ignored\n", src->id, w, h);
+            return false;
+        }
+        if (!src->ring.resize_if_idle(w, h)) return false;
+        std::lock_guard<std::mutex> g(zones_m_);
+        if (cam->zone_mask) CK(cudaFree(cam->zone_mask));
+        CK(cudaMalloc(&cam->zone_mask, (size_t)w * h));
+        draw_zones(cam);
+    }
+    if (fps >= 1.0) {
+        src->period = 1.0 / fps;
+        src->ratio = cam->ratio = std::min(1.0, cfg_.analyze_fps / fps);
+        src->fps_set = fps;
+    }
+    return true;
 }
 
 void Pipeline::run_live(int n) {
@@ -536,6 +579,8 @@ void Pipeline::run_live(int n) {
     // control lines on stdin:
     //   Z <cam> <zones> { <label> <points> x y x y ... }     replace the camera's zones (coordinates 0..1)
     //   E <cam> <track> <label>                              store this track's face as gallery row <label>
+    //   C <cam> <url>                                        read this camera from a network address (rtsp://...)
+    //   C <cam> -                                            back to the camera's pipe
     //   Q                                                    stop
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -558,6 +603,11 @@ void Pipeline::run_live(int n) {
             char buf[96];
             std::snprintf(buf, sizeof(buf), "{\"event\":\"zones\",\"cam\":%d,\"count\":%zu}\n", cam, zones.size());
             put_line(buf);
+        } else if (cmd == "C") {
+            int cam = -1;
+            std::string url;
+            is >> cam >> url;
+            if (is && cam >= 0 && cam < n) cams_[cam]->src.dec->set_url(url == "-" ? std::string() : url);
         } else if (cmd == "E") {
             int cam = -1, label = -1;
             unsigned tid = 0;
@@ -741,9 +791,13 @@ void Pipeline::sched_loop() {
             b.f[i] = FrameRef{ring.y(c->items[i].slot), ring.uv(c->items[i].slot), ring.pitch(c->items[i].slot), ring.w(), ring.h(),
                               c->items[i].cam->src.dec->matrix()};
         }
-        const int fw = b.f[0].w, fh = b.f[0].h;
-        const float scale = std::min((float)DET_W / fw, (float)DET_H / fh) * cfg_.det_zoom;
-        b.lb = Letterbox{scale, (DET_W - fw * scale) * 0.5f, (DET_H - fh * scale) * 0.5f, fw, fh};
+        for (int i = 0; i < n; ++i) {      // each frame is letterboxed by its own size: cameras may differ
+            const int w = b.f[i].w, h = b.f[i].h;
+            const float scale = std::min((float)DET_W / w, (float)DET_H / h) * cfg_.det_zoom;
+            b.lbf[i] = Letterbox{scale, (DET_W - w * scale) * 0.5f, (DET_H - h * scale) * 0.5f, w, h};
+        }
+        b.lb = b.lbf[0];                   // the separate-kernels path below takes one geometry: same-size cameras only
+        const int fw = b.f[0].w;
         if (cfg_.unified) {
             ZoneMasks zmu{};
             zmu.pitch = fw;
@@ -1471,6 +1525,7 @@ std::string Pipeline::eval_boxes(int N) {
             d.det.f[0] = FrameRef{ring.y(0), ring.uv(0), ring.copy_pitch(), ring.w(), ring.h(), dec.matrix()};
             const float scale = std::min((float)DET_W / ring.w(), (float)DET_H / ring.h());
             d.det.lb = Letterbox{scale, (DET_W - ring.w() * scale) * 0.5f, (DET_H - ring.h() * scale) * 0.5f, ring.w(), ring.h()};
+            d.det.lbf[0] = d.det.lb;
             d.trk[0] = TrackItem{0, f, last < 0 ? 1 : f - last, f * dt, dt, d.det.f[0]};
             CK(cudaMemcpyAsync(u_.desc, &d, sizeof(d), cudaMemcpyHostToDevice, det_s_));
             if (cfg_.uni_split) {

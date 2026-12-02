@@ -367,7 +367,7 @@ __global__ void finalize_output_kernel(const TickDesc* __restrict__ td, TrackTab
     const TrackItem it = td->trk[blockIdx.x];
     const int gap = min(max(it.gap, 1), OUT_RING), base = it.cam * TRK;
     const uint8_t* zm = td->zones.m[blockIdx.x];      // this camera's zone label image (frame-sized), may be null
-    const int zpitch = td->zones.pitch;
+    const int zpitch = it.f.w;                        // the mask is as wide as this camera's frame
     int boxes = 0, named = 0;
     for (int e = threadIdx.x; e < gap * TRK; e += blockDim.x) {
         const int r = e / TRK, s = e - r * TRK;

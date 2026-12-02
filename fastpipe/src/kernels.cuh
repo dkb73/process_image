@@ -33,8 +33,9 @@ struct Letterbox {
 // Passed by value as a kernel parameter (about 1 KB): no host->device copy per batch
 struct DetBatch {
     FrameRef f[MAX_DET_B];
-    Letterbox lb;
+    Letterbox lb;                 // launch_prep_det / launch_decode_nms: one geometry for the whole batch
     int n;
+    Letterbox lbf[MAX_DET_B];     // unified pipeline: one geometry per frame, so cameras of different sizes share a batch
 };
 
 // Per-frame detection results, written by K2 straight into host-mapped pinned memory
@@ -50,7 +51,7 @@ struct FrameDets {
 // Per-frame zone masks (one uint8 label image per camera, frame-sized): "camera frame split into sections"
 struct ZoneMasks {
     const uint8_t* m[MAX_DET_B];
-    int pitch;
+    int pitch;                    // launch_decode_nms only; the unified pipeline uses each frame's own width
 };
 
 // One face crop request (written by the CPU tracker into host-mapped memory, read once per block by K3)

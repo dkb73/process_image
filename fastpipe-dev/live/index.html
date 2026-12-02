@@ -119,7 +119,9 @@
 
 <script>
 'use strict';
-const W = 1280, H = 720, FPS = 30, USPF = Math.round(1e6 / FPS), NCAM = 2;
+const W = 1280, H = 720, FPS = 30, USPF = Math.round(1e6 / FPS);
+// two camera panels; open the page with ?cams=8 for more (the service's own limit is FP_MAX_CAMS, 16 by default)
+const NCAM = Math.max(1, Math.min(64, parseInt(new URLSearchParams(location.search).get('cams'), 10) || 2));
 const COLORS = ['#3b82f6', '#22a565', '#f08c2e', '#a855f7', '#e5484d', '#0fb5ae', '#d4a700', '#e0457b'];
 const $ = (s, r = document) => r.querySelector(s);
 
@@ -142,6 +144,10 @@ class Panel {
   constructor(i) {
     this.i = i;
     this.pipe = -1;                    // camera index inside the pipeline while running
+    this.rtsp = null;                  // address of an IP camera: the service reads it itself, the page sends no video
+    this.net = false;                  // running on an IP camera: boxes only, no picture
+    this.camW = W; this.camH = H;      // frame size the boxes are in (an IP camera reports its own)
+    this.camInfo = null;               // last camera event of an IP camera
     this.zones = [];
     try { this.zones = JSON.parse(localStorage.getItem('fpzones:' + i) || '[]'); } catch (e) { this.zones = []; }
     this.frames = [];                  // sent frames waiting for their result: {seq, bmp, t}
@@ -203,10 +209,14 @@ class Panel {
     devices.forEach((d, k) => add('cam:' + d.deviceId, d.label || 'Camera ' + (k + 1)));
     add('file', 'Video file from this Mac…');
     clips.forEach((c) => add('clip:' + c, 'Test clip: ' + c));
-    if ([...this.sel.options].some((o) => o.value === cur)) this.sel.value = cur;
+    if (this.rtsp) add('rtsp:set', 'IP camera: ' + this.rtsp.replace(/^(rtsps?:\/\/)[^/@]*@/, '$1'));
+    add('rtsp', 'IP camera (RTSP address)…');
+    if (this.rtsp) this.sel.value = 'rtsp:set';
+    else if ([...this.sel.options].some((o) => o.value === cur)) this.sel.value = cur;
   }
-  hasSource() { return !!this.stream || (!!this.video.src && !this.video.paused); }
+  hasSource() { return !!this.rtsp || !!this.stream || (!!this.video.src && !this.video.paused); }
   async stopSource() {
+    this.rtsp = null;
     this.sourceGen++;
     if (this.reader) { try { await this.reader.cancel(); } catch (e) {} this.reader = null; }
     if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
@@ -218,9 +228,21 @@ class Panel {
   }
   async pickSource(v) {
     if (state !== 'idle') { toast('Stop the pipeline before changing the source'); this.fillSources(); return; }
+    if (v === 'rtsp:set') return;                             // the IP camera already chosen
     await this.stopSource();
     $('.empty', this.el).hidden = !!v;
-    if (!v) return;
+    if (!v) { this.fillSources(); return; }
+    if (v === 'rtsp') {
+      // the service connects to the camera itself; the address is kept in this page only, never stored
+      const u = (prompt('Camera address, for example rtsp://user:password@192.168.1.20:554/stream1') || '').trim();
+      if (/^rtsps?:\/\/\S+$/.test(u)) this.rtsp = u;
+      else { if (u) toast('That is not an RTSP address'); $('.empty', this.el).hidden = false; }
+      this.fillSources();
+      if (!this.rtsp) this.sel.value = '';
+      return;
+    }
+    this.fillSources();
+    this.sel.value = v;
     if (v === 'file') { this.file.value = ''; this.file.click(); return; }
     if (v.startsWith('clip:')) return this.openUrl('/clip/' + v.slice(5));
     try {
@@ -299,6 +321,12 @@ class Panel {
     this.frames.forEach((f) => f.bmp.close());
     this.frames = []; this.results.clear();
     this.shown = null;
+    if (this.rtsp) {                   // an IP camera: nothing to encode or send, only results to show
+      this.net = true; this.camInfo = null;
+      this.sending = true;
+      this.sendZones();
+      return;
+    }
     const base = { width: W, height: H, bitrate: 3_500_000, framerate: FPS, latencyMode: 'realtime', avc: { format: 'annexb' } };
     let cfg = null;
     for (const codec of ['avc1.42E01F', 'avc1.4D401F', 'avc1.64001F']) {
@@ -332,12 +360,30 @@ class Panel {
     if (this.enc) { try { this.enc.close(); } catch (e) {} this.enc = null; }
     this.frames.forEach((f) => { if (!this.shown || f.bmp !== this.shown.bmp) f.bmp.close(); });
     this.frames = []; this.results.clear();
-    if (this.shown) { try { this.shown.bmp.close(); } catch (e) {} }
+    if (this.shown && this.shown.bmp) { try { this.shown.bmp.close(); } catch (e) {} }
     this.shown = null;
+    if (this.net) { this.net = false; this.camW = W; this.camH = H; this.stage.style.aspectRatio = ''; this.resize(); }
+  }
+  // an IP camera connected, dropped, or was refused: its boxes are in the camera's own frame size
+  onCamera(m) {
+    this.camInfo = m;
+    if (m.state === 'online' && m.w && m.h) {
+      this.camW = m.w; this.camH = m.h;
+      this.stage.style.aspectRatio = m.w + ' / ' + m.h;
+      this.resize();
+    } else if (m.state !== 'online') {
+      this.shown = null;
+    }
   }
 
   // ---------- results from the pipeline: one message per frame, matched to the kept frame by its number
   onResult(m) {
+    if (this.net) {                    // no picture to line the boxes up with: show the newest ones at once
+      this.shown = { bmp: null, boxes: m.b };
+      this.resN++;
+      if (m.det) this.gpuMs += (m.ms - this.gpuMs) * 0.1;
+      return;
+    }
     this.results.set(m.seq, m.b);
     if (m.seq > this.maxRes) this.maxRes = m.seq;
     if (this.results.size > 240) {                            // results whose frame is long gone
@@ -385,7 +431,7 @@ class Panel {
     }
     // not drawing: clicking a face opens the name box
     if (!this.shown || state !== 'running') return;
-    const x = p[0] * W, y = p[1] * H;
+    const x = p[0] * this.camW, y = p[1] * this.camH;
     let best = null;
     for (const b of this.shown.boxes) {
       if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) {
@@ -455,7 +501,7 @@ class Panel {
     for (const [l, n] of names) if (n.toLowerCase() === name.toLowerCase()) label = l;
     if (label < 0) { label = nextLabel++; names.set(label, name); }
     if (label >= 300) { toast('Name list is full'); return; }
-    ws.send(JSON.stringify({ op: 'enroll', cam: this.pipe, track: this.enrollTrack, label }));
+    ws.send(JSON.stringify({ op: 'enroll', cam: this.pipe, track: this.enrollTrack, label, name }));
     $('.enroll', this.el).hidden = true;
     toast('Saving ' + name + '…');
   }
@@ -465,7 +511,7 @@ class Panel {
     const r = this.stage.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
     const w = Math.max(320, Math.round(r.width * dpr));
     this.canvas.width = w;
-    this.canvas.height = Math.round(w * 9 / 16);
+    this.canvas.height = Math.round(w * this.camH / this.camW);
     this.dpr = dpr;
   }
   render(now) {
@@ -488,7 +534,7 @@ class Panel {
         this.results.delete(f.seq);
       }
     }
-    const c = this.ctx, cw = this.canvas.width, ch = this.canvas.height, k = cw / W, dpr = this.dpr;
+    const c = this.ctx, cw = this.canvas.width, ch = this.canvas.height, k = cw / this.camW, dpr = this.dpr;
     const img = this.sending ? (this.shown && this.shown.bmp) : this.preview;
     c.fillStyle = '#000';
     c.fillRect(0, 0, cw, ch);
@@ -496,6 +542,13 @@ class Panel {
     c.lineJoin = 'round';
     c.font = `600 ${12 * dpr}px -apple-system, "Segoe UI", sans-serif`;
     c.textBaseline = 'top';
+    if (this.net || (this.rtsp && !this.sending)) {
+      c.fillStyle = '#b8b8b2';
+      const st = this.camInfo ? this.camInfo.state : (this.sending ? 'connecting' : '');
+      c.fillText(!this.sending ? 'IP camera chosen. Start the pipeline to connect.'
+        : st === 'online' ? 'IP camera: the service reads the video itself, so only the boxes are shown here.'
+        : 'IP camera ' + st + (this.camInfo && this.camInfo.detail ? ': ' + this.camInfo.detail : '…'), 10 * dpr, ch - 22 * dpr);
+    }
     // zones, in drawing order (later ones lie on top, as in the pipeline)
     for (const z of this.zones) {
       c.beginPath();
@@ -568,7 +621,11 @@ class Panel {
   tickStats() {
     this.fpsSent = this.sentN; this.fpsRes = this.resN;
     this.sentN = 0; this.resN = 0;
-    $('.stats', this.el).textContent = this.sending
+    const ci = this.camInfo;
+    $('.stats', this.el).textContent = this.net
+      ? (ci && ci.state === 'online' ? `online ${ci.w}×${ci.h}, ${ci.fps} fps, ${ci.codec}` : (ci ? ci.state : 'connecting'))
+        + ` · results ${this.fpsRes} fps · GPU ${Math.round(this.gpuMs)} ms`
+      : this.sending
       ? `sent ${this.fpsSent} fps · results ${this.fpsRes} fps · shown ${Math.round(this.delay)} ms behind · GPU ${Math.round(this.gpuMs)} ms`
       : '';
   }
@@ -593,6 +650,7 @@ function connect() {
     if (m.event === 'ready') onReady(m);
     else if (m.event === 'stopped') { if (state !== 'idle') { localStop(); toast(m.reason || (m.code ? 'The pipeline stopped (exit code ' + m.code + ')' : 'Pipeline stopped'), 6000); } }
     else if (m.event === 'error') { localStop(); toast('Could not start the pipeline: ' + m.message, 8000); }
+    else if (m.event === 'camera') { const p = panels.find((q) => q.pipe === m.cam); if (p) p.onCamera(m); }
     else if (m.event === 'enrolled') toast('Saved ' + (names.get(m.label) || 'face') + '. The name appears within a second.');
     else if (m.event === 'enroll_failed') toast('Could not save that face: the person left the view. Try again.');
     else if (m.event === 'log') $('#note').textContent = m.line.replace(/^\[[^\]]*\]\s*/, '').slice(0, 90);
@@ -601,10 +659,10 @@ function connect() {
 let active = [];
 async function start() {
   if (state !== 'idle') { stop(); return; }
-  if (!('VideoEncoder' in window)) { toast('This browser has no video encoder (WebCodecs). Use Chrome.', 8000); return; }
   if (!ws || ws.readyState !== 1) { toast('Not connected to the laptop yet'); return; }
   active = panels.filter((p) => p.hasSource());
   if (!active.length) { toast('Pick a camera first'); return; }
+  if (active.some((p) => !p.rtsp) && !('VideoEncoder' in window)) { toast('This browser has no video encoder (WebCodecs). Use Chrome.', 8000); return; }
   names.clear(); nextLabel = 0;
   state = 'starting';
   setStatus('Starting GPU pipeline…', 'warn');
@@ -613,7 +671,8 @@ async function start() {
   const zs = $('#zoom').value;
   const zoom = zs === 'auto' ? (active.some((p) => p.sel.value.startsWith('cam:')) ? 0.5 : 1) : +zs;
   $('#zoom').disabled = true;
-  ws.send(JSON.stringify({ op: 'start', cams: active.length, zoom }));
+  // one entry per camera: an IP camera's address, or null for video this page sends
+  ws.send(JSON.stringify({ op: 'start', sources: active.map((p) => p.rtsp || null), zoom }));
 }
 async function onReady(m) {
   if (state !== 'starting') return;
