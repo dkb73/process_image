@@ -41,9 +41,10 @@ it was built from are in `.claude/memory/`.
   EdgeFace is CC BY-NC-SA 4.0, the InsightFace weights are non-commercial).
 - **The service** is `fastpipe-dev/live/bridge.py` over `fastpipe --live`: one session at a time, up to 4 cameras, no
   login. Its endpoints, data formats and the `/healthz` and `/readyz` probes are in `fastpipe-dev/live/API.md`.
-- **Docker:** `fastpipe-deploy/`. Docker restarts a crashed container but not an unhealthy one;
-  `fastpipe-deploy/SUPERVISION.md` compares the ways to fix that. `fastpipe-deploy/README.md` says what has and has not
-  been tested.
+- **Docker:** `fastpipe-deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
+  662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.
+  Docker restarts a crashed container but not an unhealthy one; `fastpipe-deploy/SUPERVISION.md` compares the ways
+  to fix that. `fastpipe-deploy/README.md` says what has and has not been tested.
 - **Test machine:** a Windows 11 laptop with an RTX 3060 Laptop GPU (6 GB), running WSL2 Ubuntu 24.04 with CUDA 12.6
   and TensorRT 10.16. Scripts in `fastpipe/setup` and `fastpipe-dev/tools` carry its paths (`E:\bench`,
   `/root/fastpipe`).
@@ -51,7 +52,11 @@ it was built from are in `.claude/memory/`.
 ## Working on the test machine: what went wrong before
 
 - Long commands over ssh get cut off. Start them detached, write to a log file, and poll the log.
-- WSL crashes when it runs out of host memory (the error mentions a deleted network name). 64 dense cameras is the
-  edge. Run evaluations one model per process.
+- WSL is killed with a kernel panic ("fatal machine check") when Windows cannot give it memory. On the test laptop
+  that happens early, because its C: drive is full and the paging file cannot grow. Seen from ssh, the error mentions
+  a deleted network name. Keep the Linux file cache small during heavy disk work (`echo 1 > /proc/sys/vm/drop_caches`
+  in a loop), compile with few parallel jobs, and run evaluations one model per process.
+- WSL shuts down when no `wsl.exe` session is attached, and a process started from a session dies with it. Start long
+  jobs with `systemd-run` and keep one session open.
 - One GPU: run one measurement at a time, or the timings mean nothing.
 - TensorRT engines are tied to the GPU and the TensorRT version. Build them on the machine that runs them.

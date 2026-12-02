@@ -4,7 +4,9 @@
 #
 # Not yet run anywhere: see "Tested and not tested" in README.md.
 # Settings (in the shell or in a .env file beside this file):
-#   FP_MODELS_DIR  folder on the host with det_r384.onnx and the recogniser's ONNX file (required)
+#   FP_MODELS_DIR    folder on the host with det_r384.onnx and the recogniser's ONNX file (required)
+#   FP_TENSORRT_DIR  the host's TensorRT folder, holding lib/libnvinfer.so.10 and bin/trtexec (required; the image
+#                    has no TensorRT of its own). host_tensorrt.sh makes one from an apt install.
 #   FP_REC         recogniser engine, default rec_edgeface_s_fp16.plan
 #   FP_PUBLISH     host address and port to publish on, default 127.0.0.1:8765 (this machine only)
 #   FP_SELFCHECK   1 = load the engines once at start-up before reporting ready, default 0
@@ -16,6 +18,8 @@ services:
     build:
       context: ..                           # the project root
       dockerfile: fastpipe-deploy/Dockerfile
+      args:
+        TENSORRT: host                      # the image holds no TensorRT; see FP_TENSORRT_DIR below
     # Restarts the container when its main process exits, and after a reboot. It does not restart a container that
     # is only unhealthy: see SUPERVISION.md.
     restart: unless-stopped
@@ -29,6 +33,8 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
     volumes:
       - ${FP_MODELS_DIR:?set FP_MODELS_DIR to the folder that holds the ONNX files}:/models:ro
+      # TensorRT from the host. For an image built with TENSORRT=bundled, delete this line.
+      - ${FP_TENSORRT_DIR:?set FP_TENSORRT_DIR to the host folder that holds TensorRT (lib/ and bin/trtexec)}:/opt/tensorrt:ro
       # Engines built on the first start. They are kept across restarts and across new images.
       - engines:/opt/fastpipe/engines
       # Optional test clips for the page (*.mp4):

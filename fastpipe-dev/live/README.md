@@ -88,6 +88,7 @@ has the same shape both times:
  "failed": ["rec_engine"],
  "checks": {
   "binary":         {"ok": true,  "detail": "ok", "path": "/opt/fastpipe/build/fastpipe"},
+  "libraries":      {"ok": true,  "detail": "every library was found"},
   "det_engine":     {"ok": true,  "detail": "ok", "path": "/opt/fastpipe/engines/det_r384_fp16.plan"},
   "rec_engine":     {"ok": false, "detail": "missing", "path": "/opt/fastpipe/engines/rec_edgeface_s_fp16.plan"},
   "rec_thresholds": {"ok": true,  "detail": "match_thr 0.58, unknown_thr 0.38", "path": "/opt/fastpipe/engines/rec_edgeface_s_fp16.thr"},
@@ -103,6 +104,7 @@ has the same shape both times:
 | Check | Passes when | Other fields |
 |---|---|---|
 | `binary` | `FP_BIN` is a file the bridge may execute | `path` |
+| `libraries` | Every shared library `FP_BIN` needs is found (`ldd`). A good answer is reused for 5 minutes, a bad one for 10 seconds. Fails when TensorRT is neither in the image nor mounted | |
 | `det_engine` | `FP_ENGINES/det_r384_fp16.plan` is a readable file that is not empty | `path` |
 | `rec_engine` | `FP_ENGINES/FP_REC` is a readable file that is not empty | `path` |
 | `rec_thresholds` | The `.thr` file beside the recogniser engine holds `match_thr` and `unknown_thr`. Without it `fastpipe` would use ArcFace R50's thresholds without saying so | `path` |

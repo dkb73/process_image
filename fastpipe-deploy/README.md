@@ -3,9 +3,10 @@
 Runs the face-recognition service in a container: the `fastpipe` pipeline with `bridge.py` in front of it, on one
 NVIDIA GPU, with a health check.
 
-**Status: the image has not been built and nothing here has run on a GPU.** The GPU machine was not reachable when
-this was written. The health probes, the entrypoint and the health-check script were run on a Mac against stand-ins.
-The exact list is under [Tested and not tested](#tested-and-not-tested).
+**Status: built and run on one GPU machine** (3 December 2026): a Windows 11 laptop with an RTX 3060 Laptop GPU,
+WSL2 Ubuntu 24.04, Docker Engine 29.1.3 and NVIDIA Container Toolkit 1.19.0. The image is 662 MB. The container built
+its engines, decoded video on the GPU and returned results for a two-camera session, and both probes behaved as
+described. What was and was not covered is under [Tested and not tested](#tested-and-not-tested).
 
 ## Files
 
@@ -16,6 +17,7 @@ The exact list is under [Tested and not tested](#tested-and-not-tested).
 | `docker-compose.yml` | GPU access, port, volumes, restart policy and health check |
 | `entrypoint.sh` | Runs when the container starts: builds missing engines, then starts the bridge |
 | `healthcheck.py` | The container's health check: asks `/readyz` and prints what failed |
+| `host_tensorrt.sh` | Run once on the host: puts the host's TensorRT in one folder that can be mounted into the container |
 | `.gitignore` | Keeps your own `.env` out of git |
 | `SUPERVISION.md` | What to run the container under so that it is restarted when it is unhealthy, and how to monitor it |
 | `README.md` | This page |
@@ -28,40 +30,73 @@ page in [`../fastpipe-dev/live/`](../fastpipe-dev/live/README.md).
 - An x86-64 Linux machine with an NVIDIA GPU of the RTX 30 series or newer. `fastpipe` is compiled for compute
   capability 8.6 (`CMAKE_CUDA_ARCHITECTURES 86`), so it does not run on older GPUs.
 - An NVIDIA driver that supports CUDA 12.6.
-- Docker Engine with the Compose plugin, and the NVIDIA Container Toolkit.
+- Docker Engine and the NVIDIA Container Toolkit. Docker Compose is optional; the `docker run` line below does the
+  same.
+- **TensorRT 10 on the host** (the default; see [TensorRT](#tensorrt-from-the-host-or-in-the-image)). The image does
+  not carry it.
 - The ONNX model files in one folder: `det_r384.onnx` and the recogniser's file (`rec_edgeface_s.onnx` for the
   default). They are not in this repository. [`../fastpipe/README.md`](../fastpipe/README.md) says where they come
   from and what their licences allow.
-- About 20 GB of free disk for the build. The finished image is about 4 to 5 GB, most of it TensorRT. Both figures are
-  estimates from package sizes, not measurements.
+- About 15 GB of free disk for the build: the build stage's CUDA image is 11.5 GB. It is not part of the result.
 
 ## Build and run
 
 Run these in the project root. The build context is the project root.
 
 ```bash
-export FP_MODELS_DIR=/path/to/onnx            # the folder with the ONNX files
-docker compose -f fastpipe-deploy/docker-compose.yml up -d --build
-docker compose -f fastpipe-deploy/docker-compose.yml logs -f          # watch the first start
+sudo fastpipe-deploy/host_tensorrt.sh /opt/tensorrt      # once: the host's TensorRT in one folder
+docker build -f fastpipe-deploy/Dockerfile -t fastpipe:local .
+docker run -d --name fastpipe --gpus all --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
+  -v /path/to/onnx:/models:ro \
+  -v /opt/tensorrt:/opt/tensorrt:ro \
+  -v fastpipe_engines:/opt/fastpipe/engines \
+  fastpipe:local
+docker logs -f fastpipe                                    # watch the first start
 ```
 
 Then open `http://localhost:8765` on the GPU machine. From another machine, see [Reaching the page](#reaching-the-page).
 
-Without Compose:
+With Compose (not run on the test machine, which has no Compose plugin):
 
 ```bash
-docker build -f fastpipe-deploy/Dockerfile -t fastpipe:local .
-docker run -d --name fastpipe --gpus all --restart unless-stopped \
-  -p 127.0.0.1:8765:8765 -v /path/to/onnx:/models:ro -v fastpipe_engines:/opt/fastpipe/engines fastpipe:local
+export FP_MODELS_DIR=/path/to/onnx            # the folder with the ONNX files
+export FP_TENSORRT_DIR=/opt/tensorrt          # the host's TensorRT folder
+docker compose -f fastpipe-deploy/docker-compose.yml up -d --build
 ```
 
-### The first start builds the engines
+## TensorRT: from the host or in the image
+
+TensorRT is what runs the two models, and `fastpipe` cannot start without its library. It is also large: 3.4 GB
+installed, most of it the libraries that build engines. The Dockerfile's `TENSORRT` build argument says where it
+comes from.
+
+| `TENSORRT=` | Image size | What the host must provide |
+|---|---|---|
+| `host` (default) | 662 MB, measured | TensorRT 10 in one folder, mounted at `/opt/tensorrt` |
+| `bundled` | about 4 GB, estimated from the package size; this variant was not built | Nothing |
+
+**`host`.** The container expects `/opt/tensorrt/lib` (with `libnvinfer.so.10`) and `/opt/tensorrt/bin/trtexec`.
+
+- If TensorRT came from NVIDIA's apt packages, its files sit among the system libraries. `host_tensorrt.sh` gathers
+  them into one folder as hard links, which take no extra space. Run it again after TensorRT is upgraded.
+- If TensorRT was unpacked from NVIDIA's tar file, that folder already has `lib/` and `bin/`: mount it as it is.
+- The host's TensorRT must have the same major version the pipeline was compiled against (10; `TRT_VERSION` in the
+  Dockerfile), and must run on Ubuntu 24.04's C library, since it runs inside the container.
+- Without the mount the container still starts. The log says what is missing and `/readyz` answers 503 on the
+  `libraries` check.
+- Engines are built with the host's TensorRT. After upgrading it, delete the engines volume so they are built again.
+
+**`bundled`.** `docker build --build-arg TENSORRT=bundled ...`. The image then holds TensorRT and needs no mount; with
+Compose, delete the `/opt/tensorrt` line from `docker-compose.yml`.
+
+## The first start builds the engines
 
 A TensorRT engine only works on the GPU model and the TensorRT version it was built with. So the image holds no
 engines. `entrypoint.sh` builds the two the service uses (detector and recogniser) with
 `fastpipe/setup/build_engines.sh` and stores them in the `engines` volume.
 
-- This takes minutes. How many has not been measured in a container.
+- This takes minutes: about 5 on the test machine (detector 3.5 minutes, recogniser 1.3).
 - **Nothing listens on the port until the build is done.** The health check allows 15 minutes for it
   (`start_period`). Raise that if your build takes longer.
 - Later starts find the engines in the volume and start the bridge at once.
@@ -72,16 +107,18 @@ engines. `entrypoint.sh` builds the two the service uses (detector and recognise
 so `/readyz` cannot tell that they no longer load. `docker compose -f fastpipe-deploy/docker-compose.yml down`, then
 `docker volume rm fastpipe_engines`, then start again. `FP_SELFCHECK=1` catches this case at start-up.
 
-### Settings
+## Settings
 
-Set these in the shell or in a `.env` file beside `docker-compose.yml`.
+For Compose, set these in the shell or in a `.env` file beside `docker-compose.yml`. With `docker run`, pass the
+same names with `-e` (and the two folders with `-v`, as in the command above).
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `FP_MODELS_DIR` | none, required | Host folder with the ONNX files, mounted read-only at `/models` |
+| `FP_TENSORRT_DIR` | none, required | Host folder with TensorRT (`lib/` and `bin/trtexec`), mounted read-only at `/opt/tensorrt` |
 | `FP_REC` | `rec_edgeface_s_fp16.plan` | Recogniser engine. The engine is built from the ONNX file of the same name: `rec_r50_fp16.plan` from `rec_r50.onnx`, `rec_r50_int8.plan` from `rec_r50_int8.onnx` |
 | `FP_PUBLISH` | `127.0.0.1:8765` | Host address and port the service is published on |
-| `FP_SELFCHECK` | `0` | `1`: load both engines once at start-up before reporting ready. Not tested on a GPU |
+| `FP_SELFCHECK` | `0` | `1`: load both engines once at start-up before reporting ready. Adds about 7 seconds |
 
 The bridge reads more variables (timings of the readiness rules, folders). They are listed in
 [`../fastpipe-dev/live/README.md`](../fastpipe-dev/live/README.md) and can be added under `environment:`.
@@ -98,6 +135,7 @@ Both are plain `GET` requests on the service port and need no login.
 `/readyz` fails when any of these is true:
 
 - the `fastpipe` binary, the detector engine, the recogniser engine or its `.thr` threshold file is missing;
+- a library `fastpipe` needs is not found, which is what a missing TensorRT mount looks like;
 - `nvidia-smi` lists no GPU, or does not answer within 5 seconds (one answer is reused for 10 seconds);
 - a session is open and `fastpipe` has exited on its own, has not reported ready within 60 seconds, or has returned
   no result while frames kept going in for more than 10 seconds;
@@ -112,8 +150,8 @@ curl -s http://localhost:8765/readyz
 docker inspect --format '{{json .State.Health}}' fastpipe-fastpipe-1      # the last health-check results and reasons
 ```
 
-What the probes do not show: that CUDA, TensorRT and NVDEC work. `nvidia-smi` only shows that the driver answers.
-The first real proof is a session that reports ready and returns results, or `FP_SELFCHECK=1` for the engines.
+What the probes do not show on their own: that CUDA, TensorRT and NVDEC work. `nvidia-smi` only shows that the
+driver answers. `FP_SELFCHECK=1` adds proof that both engines load; a session that returns results proves the rest.
 
 ## What restarts on what
 
@@ -150,17 +188,23 @@ port. Outside a container the default is still loopback.
 
 - **Base images:** `nvidia/cuda:12.6.3-devel-ubuntu24.04` to build, `nvidia/cuda:12.6.3-base-ubuntu24.04` to run. This
   is the Ubuntu and CUDA version the pipeline was measured on.
-- **TensorRT:** 10.16.1.11 from NVIDIA's apt repository, the version `fastpipe/setup/wsl_trt_install.sh` installs.
+- **TensorRT:** the build stage installs 10.16.1.11 from NVIDIA's apt repository (the version
+  `fastpipe/setup/wsl_trt_install.sh` installs) to compile against. The runtime image has none unless it is built
+  with `TENSORRT=bundled`.
 - **FFmpeg:** 6.1 from Ubuntu's packages. It finds the NVIDIA decoder (NVDEC) at run time through `libnvcuvid`, which
   the NVIDIA Container Toolkit adds to the container only when the `video` capability is asked for. The image and
   the Compose file set `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`. The `nvidia/cuda` images leave `video` out.
-- **In the runtime image:** the CUDA runtime library, the TensorRT libraries, `trtexec` (needed to build engines on
-  the target GPU), FFmpeg's libraries, Python for the bridge, `tini`, the `fastpipe` binary, `build_engines.sh`,
-  `bridge.py` and `index.html`. No compiler, no headers, no models, no engines.
+- **In the runtime image:** the CUDA runtime library, FFmpeg's libraries, Python for the bridge, `tini`, the
+  `fastpipe` binary, `build_engines.sh`, `bridge.py` and `index.html`. No compiler, no headers, no models, no engines.
+  Of the 662 MB, 225 MB is Python, `tini` and FFmpeg's libraries, 162 MB the CUDA base, 88 MB Ubuntu, and 1 MB the
+  pipeline.
 - **User:** the service runs as `fastpipe` (uid 10001), not root. A bind-mounted engines folder must be writable by
   that uid; the named volume in the Compose file already is.
-- **Build arguments:** `CUDA_VERSION`, `UBUNTU_VERSION`, `TRT_VERSION`, and `RUNTIME_FLAVOR` (`base`; use `runtime`
-  if the build stops with "libraries missing").
+- **Build arguments:** `TENSORRT` (`host` or `bundled`), `JOBS` (parallel compile jobs; empty means one per CPU,
+  use `2` on a machine short of memory), `CUDA_VERSION`, `UBUNTU_VERSION`, `TRT_VERSION`, and `RUNTIME_FLAVOR`
+  (`base`; use `runtime` if the build stops with "libraries missing").
+- **Builder:** the Dockerfile builds with BuildKit and with Docker's older builder (a plain `docker.io` install
+  without the buildx plugin), which is what the test machine has.
 
 `Dockerfile.dockerignore` is named that way on purpose. The build context is the project root, and BuildKit reads
 `<Dockerfile>.dockerignore` beside the Dockerfile before any `.dockerignore` in the context root. So no file has to
@@ -168,35 +212,52 @@ be added to the project root.
 
 ## Tested and not tested
 
-Run on a Mac, without a GPU:
+**On the GPU machine** (see Status for what it is), with the image built as `TENSORRT=host`, `JOBS=2`:
 
-- `bridge.py` with the new probes, against a stand-in for `fastpipe`: nothing missing, engine file missing, threshold
-  file missing, binary not executable, no `nvidia-smi`, `nvidia-smi` failing, `nvidia-smi` hanging, session running,
-  `fastpipe` killed during a session, `fastpipe` not answering, `fastpipe` never ready, input paused and resumed,
-  and the start-up self-check passing and failing.
-- `entrypoint.sh` with stand-ins for `nvidia-smi` and `trtexec`: no GPU, build fails, build works, second start,
-  another recogniser, no ONNX file, `.thr` file gone, engines folder not writable.
-- `healthcheck.py` against the bridge: exit code 0 on 200, exit code 1 with the reasons on 503.
-- `docker compose config` accepts `docker-compose.yml`.
-- `fastpipe/setup/build_engines.sh` with `MODELS` and `ENGINES` set, with a stand-in `trtexec`.
+| What | Result |
+|---|---|
+| Image build | Succeeded with Docker's older builder. 662 MB |
+| First start | The entrypoint built both engines with the host's `trtexec`. The port opened 4 minutes 56 seconds after the container started |
+| `/healthz` | 200 |
+| `/readyz` | 200, every check passing: binary, libraries, both engines, thresholds, GPU, self-check, session |
+| `FP_SELFCHECK=1` | Passed: engines loaded in 6.4 seconds |
+| Two-camera session through the published port | 358 of 361 frames per camera came back in 12 seconds (the last 3 were in flight at stop), 21.5 faces per frame, 23 to 26 ms in the pipeline per frame. Video was decoded by NVDEC inside the container |
+| Zones and naming in that session | 7,178 of 7,179 zone values matched the expected zone; enrolment was accepted and the name appeared on both cameras |
+| `fastpipe` killed during a session | `/readyz` went from 200 to 503 (`session` `exited`, exit code -9), the client received `stopped`, and `/readyz` returned to 200 when the client left. The container was not restarted |
+| The container's main process killed | Docker restarted the container (restart count 1). `/readyz` answered 200 again after 12.6 seconds, with the engines reused from the volume |
+| Docker's own health state | `healthy` after the first start and after the restart |
 
-Not run, so not known to work:
+The one zone value that did not match is a face whose centre lies on a zone edge. The likely reason is that the test
+client rounds it to the other side; this was not verified.
 
-- **The image build.** `docker build` was never run. `docker build --check` was not run either, because no Docker
-  daemon was running. Open points: the apt pin that selects the TensorRT version; linking against `libnvinfer.so.10`
-  through a hand-made link instead of installing `libnvinfer-dev`; whether the `base` image has every library
-  TensorRT wants at run time. The Dockerfile stops the build if `ldd` finds a library missing.
-- **`Dockerfile.dockerignore`.** The patterns were not checked against a real build.
-- **`fastpipe` on a GPU inside a container.** Not run.
-- **NVDEC inside a container.** Not run. It depends on the toolkit adding `libnvcuvid` (the `video` capability).
-  Under WSL2 the library comes from the Windows driver folder; whether the toolkit passes it into a container there
-  is not known.
-- **The engine build in the entrypoint.** Not run with the real `trtexec`. Its duration is not measured, so the
-  15-minute `start_period` is a guess. `build_engines.sh` reads the ArcFace R50 input name with the Python `onnx`
-  package and falls back to `input.1` without it; the image has no `onnx` package, so it always falls back.
-- **`FP_SELFCHECK=1`.** Run only against the stand-in. It starts `fastpipe --live` with a camera pipe that nobody
-  writes to, waits for `ready`, then sends `Q`. This exact sequence has not run on a GPU.
-- **Listening on `0.0.0.0`.** `FP_HOST` was run with `localhost` only.
-- **The restart behaviour in the table above.** It is what Docker documents, not something observed here.
-- **Readiness timings.** The 60-second start grace and the 10-second stall limit come from the documented start time
-  of about 6 seconds, not from a measurement in a container.
+**On a Mac, without a GPU**, against stand-ins for `fastpipe`, `nvidia-smi` and `trtexec`:
+
+- The probes: engine file missing, threshold file missing, binary not executable, no `nvidia-smi`, `nvidia-smi`
+  failing or hanging, `fastpipe` not answering or never ready, input paused and resumed, self-check failing.
+- `entrypoint.sh`: no GPU, build fails, second start, another recogniser, no ONNX file, `.thr` file gone, engines
+  folder not writable. These ran before the host-TensorRT change and were not repeated after it.
+- `healthcheck.py`: exit code 0 on 200, exit code 1 with the reasons on 503.
+- `docker compose config` accepted `docker-compose.yml` before the `FP_TENSORRT_DIR` line was added.
+
+**Not run, so not known to work:**
+
+- **`docker-compose.yml`.** The test machine has no Compose plugin; the container was started with `docker run`.
+- **`TENSORRT=bundled`.** Never built to the end. Its size is an estimate.
+- **BuildKit and `Dockerfile.dockerignore`.** The build used the older builder on a folder that held only the needed
+  files.
+- **An unhealthy container.** That Docker marks it `unhealthy` and leaves it running is what Docker documents; no
+  probe was made to fail three times in a row here.
+- **The GPU disappearing, a reboot of the machine, and a missing TensorRT mount** on the real image.
+- **A reverse proxy**, and listening on a network address other than the host's loopback.
+- **Podman and the Quadlet file** in `SUPERVISION.md`.
+
+## Notes from the test machine
+
+- **WSL was killed four times while building**, each time with a kernel panic ("fatal machine check"). The cause was
+  on the Windows side: its C: drive was full, so Windows could not grow its paging file. Docker's work filled the
+  Linux file cache, Windows ran out of memory to back the WSL machine, and WSL was stopped. The same panic is a
+  [known WSL issue](https://github.com/microsoft/WSL/issues/13258) with the same remedy (let the paging file grow).
+- **What got the build through without changing Windows:** drop the Linux file cache every 3 seconds during the
+  build and the first start (`sync; echo 1 > /proc/sys/vm/drop_caches`), and compile with `JOBS=2`.
+- **WSL stops when nothing is attached to it.** The container only keeps running while a `wsl.exe` session is open
+  or WSL is told to stay up. `SUPERVISION.md` has the settings.

@@ -16,6 +16,24 @@ BRIDGE=${FP_BRIDGE:-/opt/fastpipe-dev/live/bridge.py}
 
 say() { echo "[entrypoint] $*" >&2; }
 
+# TensorRT: mounted from the host at $FP_TENSORRT (lib/ and bin/trtexec), or part of the image.
+FP_TENSORRT=${FP_TENSORRT:-/opt/tensorrt}
+if [ -x "$FP_TENSORRT/bin/trtexec" ]; then
+  export TRTEXEC=$FP_TENSORRT/bin/trtexec
+elif [ -x /usr/src/tensorrt/bin/trtexec ]; then
+  export TRTEXEC=/usr/src/tensorrt/bin/trtexec
+else
+  export TRTEXEC=
+fi
+if lost=$(ldd "$FP_BIN" 2>/dev/null | awk '/not found/ {print $1}' | grep -v '^libcuda\.so' | tr '\n' ' ') && [ -n "$lost" ]; then
+  say "fastpipe cannot start: these libraries are not in the container: $lost"
+  if [ "${FP_TENSORRT_MODE:-host}" = host ]; then
+    say "This image has no TensorRT of its own. Mount the host's TensorRT folder at $FP_TENSORRT:"
+    say "  docker run ... -v /path/on/host:$FP_TENSORRT:ro      (docker compose: set FP_TENSORRT_DIR)"
+    say "The folder must hold lib/libnvinfer.so.10 and bin/trtexec. host_tensorrt.sh makes one from an apt install."
+  fi
+fi
+
 det=det_r384_fp16          # the detector engine the bridge uses
 rec=${FP_REC%.plan}        # the recogniser engine, without .plan
 
@@ -27,7 +45,10 @@ gpu_visible() {
 }
 
 if missing; then
-  if ! gpu_visible; then
+  if [ -z "$TRTEXEC" ]; then
+    say "engines are missing and there is no trtexec to build them with: nothing can be built."
+    say "Mount the host's TensorRT at $FP_TENSORRT (see above), or build the image with TENSORRT=bundled."
+  elif ! gpu_visible; then
     say "engines are missing and nvidia-smi sees no GPU: nothing can be built."
     say "Start the container with GPU access (NVIDIA Container Toolkit; see README.md)."
   elif ! mkdir -p "$FP_ENGINES" 2>/dev/null || [ ! -w "$FP_ENGINES" ]; then

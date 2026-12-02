@@ -335,6 +335,42 @@ def check_binary():
     return {"ok": True, "detail": "ok", "path": FASTPIPE}
 
 
+_libs = {"t": 0.0, "r": None}
+_libs_lock = threading.Lock()
+
+
+def check_libraries():
+    """Does the loader find every shared library fastpipe needs (`ldd`)? In a container that takes TensorRT from the
+    host, a missing mount shows up here. A good answer is reused for 5 minutes, a bad one for 10 seconds."""
+    now = time.monotonic()
+    with _libs_lock:
+        r = _libs["r"]
+        if r is None or now - _libs["t"] >= (300 if r["ok"] else 10):
+            r = _ldd()
+            _libs.update(t=now, r=r)
+        return r
+
+
+def _ldd():
+    if not os.path.isfile(FASTPIPE):
+        return {"ok": True, "detail": "not checked: the binary is missing"}
+    try:
+        p = subprocess.run(["ldd", FASTPIPE], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=5)
+    except FileNotFoundError:
+        return {"ok": True, "detail": "not checked: this system has no ldd"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "detail": "ldd gave no answer in 5 s"}
+    except OSError as e:
+        return {"ok": True, "detail": f"not checked: {e}"}
+    lost = [line.split()[0] for line in p.stdout.decode("utf-8", "replace").splitlines() if "not found" in line]
+    if lost:
+        return {"ok": False, "detail": "not found: " + ", ".join(lost[:8])}
+    if p.returncode != 0:
+        return {"ok": True, "detail": "not checked: not a dynamically linked program"}
+    return {"ok": True, "detail": "every library was found"}
+
+
 def check_file(path):
     try:
         if not os.path.isfile(path):
@@ -398,6 +434,8 @@ def check_session(now):
 
 # The readiness rules. Every check must pass for 200; one failure gives 503.
 #   binary          FP_BIN is a file this user may execute.
+#   libraries       the loader finds every shared library FP_BIN needs (ldd). A good answer is reused for 5 minutes,
+#                   a bad one for 10 s. Fails when TensorRT is neither in the image nor mounted from the host.
 #   det_engine      FP_ENGINES/det_r384_fp16.plan is a readable file that is not empty.
 #   rec_engine      FP_ENGINES/FP_REC, the same.
 #   rec_thresholds  the .thr file beside the recogniser engine holds match_thr and unknown_thr.
@@ -418,6 +456,7 @@ def readiness():
     rec = f"{ENGINES}/{REC}"
     checks = {
         "binary": check_binary(),
+        "libraries": check_libraries(),
         "det_engine": check_file(f"{ENGINES}/{DET}"),
         "rec_engine": check_file(rec),
         "rec_thresholds": check_thresholds(thr_path(rec)),

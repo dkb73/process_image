@@ -24,7 +24,9 @@ Present layout (local, laptop `E:\bench`, and the GitHub pull request):
   `tools/{bench,check,clips,int8,exp}`; `fastpipe-dev/tools/README.md` lists every script.
 
 - `fastpipe-deploy/` (added 2026-12-02) = running it as a service: `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`,
-  `healthcheck.py`, `SUPERVISION.md` (alternatives to Kubernetes), `README.md` index (it says what has been tested).
+  `healthcheck.py`, `host_tensorrt.sh`, `SUPERVISION.md` (alternatives to Kubernetes), `README.md` index (it says what
+  has been tested). On 2026-12-03 the user chose to mount the host's TensorRT instead of putting it in the image
+  (`TENSORRT=host`, the default; image 662 MB).
   The service's API doc is `fastpipe-dev/live/API.md`.
 - `.claude/` (added 2026-12-02, at the user's request) = project knowledge for Claude, published with the repo:
   `CLAUDE.md` plus a cleaned copy of these notes in `.claude/memory/` (no home path, no session ids).

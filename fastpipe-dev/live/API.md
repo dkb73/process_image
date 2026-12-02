@@ -188,6 +188,7 @@ in both cases: `ready`, the names of the `failed` checks, and every check with `
   "failed": ["gpu"],
   "checks": {
     "binary":         {"ok": true,  "detail": "ok", "path": "/opt/fastpipe/build/fastpipe"},
+    "libraries":      {"ok": true,  "detail": "every library was found"},
     "det_engine":     {"ok": true,  "detail": "ok", "path": "/opt/fastpipe/engines/det_r384_fp16.plan"},
     "rec_engine":     {"ok": true,  "detail": "ok", "path": "/opt/fastpipe/engines/rec_edgeface_s_fp16.plan"},
     "rec_thresholds": {"ok": true,  "detail": "match_thr 0.58, unknown_thr 0.38", "path": "/opt/fastpipe/engines/rec_edgeface_s_fp16.thr"},
@@ -201,6 +202,7 @@ in both cases: `ready`, the names of the `failed` checks, and every check with `
 | Check | Passes when |
 |---|---|
 | `binary` | The pipeline program is there and can be run |
+| `libraries` | Every library the pipeline program needs is found. Fails when TensorRT is missing |
 | `det_engine`, `rec_engine` | The detector and recogniser engine files are there and not empty |
 | `rec_thresholds` | The recogniser's threshold file is there and holds both thresholds |
 | `gpu` | `nvidia-smi` lists a GPU. One answer is reused for 10 seconds; no answer within 5 seconds fails |
@@ -225,8 +227,10 @@ Two things `/readyz` cannot tell apart or see:
 - A client that sends video the pipeline cannot decode looks the same as a hung pipeline: both end up `stalled`.
 - `gpu` passing means the driver answers. It does not prove that CUDA or video decoding work.
 
-The probes were tested on a Mac with a stand-in for the pipeline, not yet on the GPU machine. Their settings, and the
-Docker image that uses them, are described in [`../../fastpipe-deploy/README.md`](../../fastpipe-deploy/README.md).
+The probes were run on the GPU machine inside the container: both answered as described, `/readyz` went to 503 when
+the pipeline was killed during a session and back to 200 when the client left. Their settings, the Docker image that
+uses them and the full list of what was tested are in
+[`../../fastpipe-deploy/README.md`](../../fastpipe-deploy/README.md).
 
 ## When something is wrong
 

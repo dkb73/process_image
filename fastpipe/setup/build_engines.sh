@@ -1,10 +1,11 @@
 #!/bin/bash
 # (WSL) Build TensorRT engines with FP16 I/O, a batch profile, and per-layer profiles for inspection.
-# MODELS=<folder with the ONNX files> and ENGINES=<folder for the engines> replace the paths below.
+# MODELS=<folder with the ONNX files>, ENGINES=<folder for the engines> and TRTEXEC=<path of trtexec> replace the
+# paths below.
 set -e
 M=${MODELS:-/mnt/e/bench/models/cpp}
 E=${ENGINES:-/root/fastpipe/engines}
-TRT=/usr/src/tensorrt/bin/trtexec
+TRT=${TRTEXEC:-/usr/src/tensorrt/bin/trtexec}
 mkdir -p $E
 build() {   # name onnx input item min opt max flags...
   local name=$1 onnx=$2 inp=$3 item=$4 lo=$5 opt=$6 hi=$7; shift 7
