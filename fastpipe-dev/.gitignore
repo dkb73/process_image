@@ -5,3 +5,5 @@ __pycache__/
 # your own machine: address, ssh user and host key of the GPU machine
 live/local.env
 live/laptop_known_hosts
+# a picture of the page with faces in it
+live/screenshot.jpg

@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+"""Tests for ../bridge.py with fake_fastpipe.py in place of the pipeline: no GPU, no camera, and no network beyond
+this machine's loopback address (standard library only).
+
+Each test class starts bridge.py as a process of its own, on a free port, with its own folders in the temporary
+directory. FP_BIN points at a two-line script that runs the fake.
+
+run: python3 test_bridge.py        (about a minute)
+
+Not covered here: the real pipeline, a camera, a browser. The video is made-up bytes with H.264 headers, except in
+RealVideo, which needs ffmpeg and is skipped without it.
+"""
+import glob
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIVE = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, LIVE)
+import bridge  # noqa: E402    (only for the tests of its parts; the sessions run in a process of their own)
+import rtsp_session  # noqa: E402
+
+SECRET = "s3cret"
+GATE = f"rtsp://user:{SECRET}@10.0.0.5:554/s1"          # never connected to: the fake only takes the text
+LOBBY = "rtsp://10.0.0.6/live"
+LEFT = {"id": 1, "name": "Door", "pts": [[0, 0], [0.5, 0], [0.5, 1], [0, 1]]}
+RIGHT = {"id": 2, "pts": [[0.5, 0], [1, 0], [1, 1], [0.5, 1]]}
+
+
+def until(what, timeout=10.0, step=0.05):
+    """Call what() until it returns something true, and return that. AssertionError after `timeout` seconds."""
+    t0 = time.monotonic()
+    while True:
+        r = what()
+        if r:
+            return r
+        if time.monotonic() - t0 > timeout:
+            raise AssertionError(f"did not happen within {timeout:g} s")
+        time.sleep(step)
+
+
+def event(kind, /, **fields):
+    return lambda m: isinstance(m, dict) and m.get("event") == kind and all(m.get(k) == v for k, v in fields.items())
+
+
+def result(cam=None):
+    return lambda m: isinstance(m, dict) and "event" not in m and (cam is None or m.get("cam") == cam)
+
+
+def binary(m):
+    return isinstance(m, bytes)
+
+
+def parse_piece(data):
+    """A video piece as bridge.py documents it. Returns (header fields, [(frame number, key, bytes), ...])."""
+    assert data[:4] == b"FPV1", data[:8]
+    cam, codec, n, w, h, fps, t = struct.unpack_from("<BBHHHId", data, 4)
+    at = 24 + 16 * n
+    frames = []
+    for i in range(n):
+        seq, size, key = struct.unpack_from("<QIB3x", data, 24 + 16 * i)
+        frames.append((seq, key, data[at:at + size]))
+        at += size
+    assert at == len(data), (at, len(data))
+    return {"cam": cam, "codec": codec, "n": n, "w": w, "h": h, "fps": fps, "t": t}, frames
+
+
+def make_h264(path, gops=3, gop=15, size=40):
+    """A raw H.264 file by its headers only (not decodable): `gops` groups of one key frame and gop - 1 others. Every
+    frame has its own filler byte. Returns the frames as a cutter must return them: [(key, bytes)]."""
+    sc = b"\x00\x00\x00\x01"
+    sps, pps = sc + b"\x67\x42\xc0\x1f\xab", sc + b"\x68\xce\x3c\x80"
+    frames = []
+    for k in range(gops * gop):
+        fill = bytes([k % 250 + 2]) * size
+        if k % gop == 0:
+            frames.append((True, sps + pps + sc + b"\x65\x88" + fill))     # parameter sets ride with the key frame
+        else:
+            frames.append((False, sc + b"\x41\x9a" + fill))
+    with open(path, "wb") as f:
+        f.write(b"".join(d for _, d in frames))
+    return frames
+
+
+class Viewer(rtsp_session.WS):
+    """A WebSocket client that keeps everything it is sent: text messages parsed (dict), binary ones as bytes."""
+
+    def __init__(self, port):
+        super().__init__("127.0.0.1", port)
+        self.cv = threading.Condition()
+        self.msgs = []
+        self.pos = 0                # wait() looks from here on
+        self.closed = False
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            while True:
+                h = self.f.read(2)
+                if len(h) < 2:
+                    break
+                op, n = h[0] & 0x0F, h[1] & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", self.f.read(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", self.f.read(8))[0]
+                data = self.f.read(n)
+                if op == 8 or len(data) < n:
+                    break
+                if op in (1, 2):
+                    with self.cv:
+                        self.msgs.append(json.loads(data) if op == 1 else data)
+                        self.cv.notify_all()
+        except (OSError, ValueError):
+            pass
+        with self.cv:
+            self.closed = True
+            self.cv.notify_all()
+
+    def raw(self, payload, op=1):
+        """Send one message exactly as given: text (op 1) or binary (op 2)."""
+        if isinstance(payload, str):
+            payload = payload.encode()
+        n, mask = len(payload), os.urandom(4)
+        if n < 126:
+            head = bytes([0x80 | op, 0x80 | n])
+        elif n < 65536:
+            head = bytes([0x80 | op, 0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head = bytes([0x80 | op, 0x80 | 127]) + struct.pack(">Q", n)
+        with self.lock:
+            self.s.sendall(head + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+
+    def wait(self, what, timeout=10.0):
+        """The next message `what` accepts, looking on from where the last wait() stopped."""
+        t_end = time.monotonic() + timeout
+        with self.cv:
+            while True:
+                while self.pos < len(self.msgs):
+                    m = self.msgs[self.pos]
+                    self.pos += 1
+                    if what(m):
+                        return m
+                left = t_end - time.monotonic()
+                if left <= 0 or self.closed:
+                    tail = [m if isinstance(m, dict) else f"<{len(m)} bytes>" for m in self.msgs[-6:]]
+                    raise AssertionError(f"no such message within {timeout:g} s (closed: {self.closed}); last: {tail}")
+                self.cv.wait(left)
+
+    def got(self, what, start=0):
+        with self.cv:
+            return [m for m in self.msgs[start:] if what(m)]
+
+    def mark(self):
+        with self.cv:
+            return len(self.msgs)
+
+    def close(self):
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.s.close()
+
+
+class Bridge:
+    """bridge.py as a process on a free port, with the fake pipeline behind it and folders of its own."""
+
+    def __init__(self, cameras=None, env=None, wait=True):
+        self.dir = tempfile.mkdtemp(prefix="fpbridge")
+        self.pipes = os.path.join(self.dir, "pipes")
+        self.ctl = os.path.join(self.dir, "control.log")
+        self.pidfile = os.path.join(self.dir, "fake.pid")
+        self.logfile = os.path.join(self.dir, "bridge.log")
+        os.makedirs(os.path.join(self.dir, "build"))
+        os.makedirs(os.path.join(self.dir, "engines"))
+        fake = os.path.join(self.dir, "build", "fastpipe")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}/fake_fastpipe.py" "$@"\n')
+        os.chmod(fake, 0o755)
+        # /readyz wants the engine files to exist; a session starts without them
+        for name, text in (("det_r384_fp16.plan", "x"), ("rec_edgeface_s_fp16.plan", "x"),
+                           ("rec_edgeface_s_fp16.thr", "match_thr 0.58\nunknown_thr 0.38\n")):
+            with open(os.path.join(self.dir, "engines", name), "w") as f:
+                f.write(text)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("FP_", "FAKE_"))}
+        e.update(FP_PORT=str(self.port), FP_HOST="127.0.0.1", FP_BIN=fake, FP_ENGINES=os.path.join(self.dir, "engines"),
+                 FP_PIPES=self.pipes, FP_CLIPS=self.dir, FP_GPU_TIMEOUT_S="2", FAKE_CTL_LOG=self.ctl,
+                 FAKE_PID_FILE=self.pidfile)
+        if cameras is not None:
+            e["FP_CAMERAS"] = os.path.join(self.dir, "cameras.json")
+            with open(e["FP_CAMERAS"], "w") as f:
+                f.write(cameras if isinstance(cameras, str) else json.dumps(cameras))
+        e.update(env or {})
+        self.out = open(self.logfile, "wb")
+        self.proc = subprocess.Popen([sys.executable, os.path.join(LIVE, "bridge.py")], env=e, stdin=subprocess.DEVNULL,
+                                     stdout=self.out, stderr=subprocess.STDOUT)
+        self.viewers = []
+        if wait:
+            try:
+                until(lambda: self.proc.poll() is not None or self.up(), 15)
+                assert self.proc.poll() is None, "bridge.py ended: " + self.log()
+            except AssertionError:
+                self.close()
+                raise
+
+    def up(self):
+        try:
+            return self.get("/healthz")[0] == 200
+        except OSError:
+            return False
+
+    def get(self, path):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def session(self):
+        return self.get("/readyz")[1]["checks"]["session"]
+
+    def viewer(self):
+        v = Viewer(self.port)
+        self.viewers.append(v)
+        return v
+
+    def hang_up(self):
+        """Close every client this test opened."""
+        for v in self.viewers:
+            v.close()
+        self.viewers = []
+
+    def controls(self, start=0):
+        """The control lines the fake pipeline has received, oldest first (of every run of it)."""
+        try:
+            with open(self.ctl) as f:
+                return f.read().splitlines()[start:]
+        except OSError:
+            return []
+
+    def pieces(self):
+        return glob.glob(os.path.join(self.pipes, "*.fpv*"))
+
+    def log(self):
+        self.out.flush()
+        with open(self.logfile, errors="replace") as f:
+            return f.read()
+
+    def close(self):
+        self.hang_up()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        text = self.log()
+        self.out.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        return text
+
+
+class Owner(unittest.TestCase):
+    """No FP_CAMERAS: one session, owned by the WebSocket that sent start."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.h264 = tempfile.mkdtemp(prefix="fph264")
+        cls.frames = make_h264(os.path.join(cls.h264, "clip.h264"))
+        cls.b = Bridge(env={"FAKE_H264": os.path.join(cls.h264, "clip.h264")})
+
+    @classmethod
+    def tearDownClass(cls):
+        text = cls.b.close()
+        shutil.rmtree(cls.h264, ignore_errors=True)
+        assert SECRET not in text and "10.0.0.5" not in text, "the bridge's log names a camera address"
+        assert "Traceback" not in text, text
+
+    def tearDown(self):
+        self.b.hang_up()            # the owner leaving ends its session
+        until(lambda: self.b.session()["state"] == "idle")
+
+    def start(self, sources=(GATE, None)):
+        v = self.b.viewer()
+        v.raw(json.dumps({"op": "start", "sources": list(sources)}))
+        self.assertEqual(v.wait(event("ready"))["cams"], len(sources))
+        return v
+
+    def test_sources_give_results(self):
+        v = self.b.viewer()
+        v.raw(json.dumps({"op": "start", "sources": [{"url": GATE, "id": "gate"}, None]}))
+        self.assertEqual(v.wait(event("ready"))["cams"], 2)
+        on = v.wait(event("camera", cam=0, state="online"))
+        self.assertEqual((on["w"], on["h"], on["codec"]), (1280, 720, "h264"))
+        r = v.wait(result(0))
+        self.assertEqual(len(r["b"]), 2)
+        self.assertTrue(all(len(b) == 8 for b in r["b"]))
+        self.assertEqual([b[4] for b in r["b"]], [1, 2])
+        s = self.b.session()
+        self.assertEqual((s["state"], s["cams"]), ("running", 2))
+        self.assertEqual([(c["id"], c["state"]) for c in s["cameras"]], [("gate", "online")])
+        self.assertNotIn("standing", s)
+        self.assertEqual(v.got(event("session")), [])           # that event is for viewers of a standing session
+        v.raw('{"op":"stop"}')
+        v.wait(event("stopped", code=0))
+        self.assertEqual(self.b.session()["state"], "idle")
+
+    def test_second_start_takes_over(self):
+        a = self.start()
+        a.wait(result(0))
+        b = self.start([LOBBY])
+        self.assertIn("Another page", a.wait(event("stopped"))["reason"])
+        b.wait(result(0))
+        mark, n0 = a.mark(), len(self.b.controls())
+        a.raw(json.dumps({"op": "zones", "cam": 0, "zones": [LEFT]}))
+        self.assertIn("no session", a.wait(event("error"))["message"])
+        a.close()                           # the page that lost its session leaves: the other one's goes on
+        time.sleep(0.6)
+        self.assertEqual(a.got(result(), mark), [])
+        b.wait(result(0))
+        r = self.b.session()
+        self.assertEqual((r["state"], r["cams"]), ("running", 1))
+        self.assertEqual(self.b.controls(n0), [])                # its zones did not reach the other page's session
+
+    def test_refused_start_changes_nothing(self):
+        a = self.start()
+        a.wait(result(0))
+        mark = a.mark()
+        a.raw(json.dumps({"op": "start", "cams": 999}))             # the client's own session stays
+        self.assertIn("cameras", a.wait(event("error"))["message"])
+        b = self.b.viewer()
+        b.raw(json.dumps({"op": "start", "sources": "gate"}))       # and so does another client's
+        self.assertIn("sources", b.wait(event("error"))["message"])
+        b.raw(json.dumps({"op": "start", "sources": [{"url": GATE, "id": ""}]}))
+        self.assertIn("camera id", b.wait(event("error"))["message"])
+        a.raw('{"op":"zones","cam":0,"zones":[]}')                  # still the owner of a running session
+        a.wait(event("zones", cam=0))
+        a.wait(result(0))
+        self.assertEqual(a.got(event("stopped"), mark), [])
+        r = self.b.session()
+        self.assertEqual((r["state"], r["cams"]), ("running", 2))
+
+    def test_stop_from_another_client(self):
+        a = self.start()
+        a.wait(result(0))
+        mark, n0 = a.mark(), len(self.b.controls())
+        b = self.b.viewer()
+        b.raw('{"op":"stop"}')
+        self.assertEqual(b.wait(event("stopped")), {"event": "stopped", "code": 0})
+        time.sleep(0.5)
+        a.wait(result(0))
+        self.assertEqual(a.got(event("stopped"), mark), [])
+        self.assertEqual(self.b.session()["state"], "running")
+        self.assertEqual(self.b.controls(n0), [])                # nothing reached the pipeline
+
+    def test_own_second_start(self):
+        a = self.start()
+        a.wait(result(0))
+        mark = a.mark()
+        a.raw(json.dumps({"op": "start", "sources": [LOBBY]}))
+        self.assertEqual(a.wait(event("ready"))["cams"], 1)
+        a.wait(event("camera", cam=0, state="online"))
+        a.wait(result(0))
+        self.assertEqual(a.got(event("stopped"), mark), [])       # "Another page..." is for another page
+        r = self.b.session()
+        self.assertEqual((r["state"], r["cams"]), ("running", 1))
+
+    def test_pipeline_that_ends_by_itself(self):
+        v = self.start()
+        v.wait(result(0))
+        with open(self.b.pidfile) as f:
+            os.kill(int(f.read()), signal.SIGKILL)
+        stopped = v.wait(event("stopped"))
+        self.assertEqual(stopped, {"event": "stopped", "code": -signal.SIGKILL})       # nobody starts it again
+        r = self.b.session()
+        self.assertEqual((r["ok"], r["state"], r["exit_code"]), (False, "exited", -signal.SIGKILL))
+        v.raw('{"op":"video","cam":0,"on":true}')
+        self.assertEqual(v.wait(event("video"))["state"], "rejected")
+        v.raw('{"op":"stop"}')
+        v.wait(event("stopped", code=0))
+        self.assertEqual(self.b.session()["state"], "idle")
+
+    def test_largest_zones_command(self):
+        v = self.start()
+        corners = [[round(k / 256, 4), round((k * 7 % 256) / 256, 4)] for k in range(256)]
+        v.raw(json.dumps({"op": "zones", "cam": 0, "zones": [{"id": i, "pts": corners} for i in range(1, 256)]}))
+        self.assertEqual(v.wait(event("zones", cam=0))["count"], 255)
+        line = self.b.controls()[-1].split()
+        self.assertEqual((line[:5], len(line)), (["Z", "0", "255", "1", "256"], 3 + 255 * (2 + 512)))
+        v.raw('{"op":"zones","cam":0,"zones":[]}')
+        self.assertEqual(v.wait(event("zones", cam=0))["count"], 0)
+        v.wait(result(0))
+
+    def test_another_client_sees_nothing(self):
+        other = self.b.viewer()
+        v = self.start()
+        v.wait(result(0))
+        time.sleep(0.5)
+        self.assertEqual(other.got(lambda m: True), [])
+
+    def test_video_pieces(self):
+        v = self.start()
+        n0 = len(self.b.controls())
+        v.raw('{"op":"video","cam":0,"on":true}')
+        self.assertEqual(v.wait(event("video", cam=0))["state"], "on")
+        seen = []
+        for _ in range(3):
+            head, frames = parse_piece(v.wait(binary))
+            self.assertEqual((head["cam"], head["codec"], head["w"], head["h"], head["fps"]), (0, 1, 1280, 720, 30000))
+            self.assertEqual(head["n"], len(frames))
+            self.assertLess(abs(head["t"] - time.time()), 30)
+            seen += frames
+        seqs = [seq for seq, _, _ in seen]
+        self.assertEqual(seqs, list(range(seqs[0], seqs[0] + len(seqs))))      # nothing lost between pieces
+        for seq, key, data in seen:         # the frames of the file, in order, each under its result's frame number
+            self.assertEqual((bool(key), data), self.frames[seq % len(self.frames)])
+        got = {m["seq"] for m in v.got(result(0))}
+        self.assertTrue(set(seqs) <= got)
+        v.raw('{"op":"video","cam":0,"on":false}')
+        self.assertEqual(v.wait(event("video", cam=0))["state"], "off")
+        time.sleep(1.5)
+        self.assertEqual(v.got(binary, v.pos), [])                              # not one piece after that answer
+        self.assertEqual(self.b.pieces(), [])                                   # every file was deleted
+        self.assertEqual([c for c in self.b.controls(n0) if c.startswith("V")], ["V 0 1", "V 0 0"])
+        self.assertEqual(v.got(lambda m: isinstance(m, dict) and "file" in m), [])     # no server path went out
+        v.wait(result(0))
+
+    def test_video_rejected(self):
+        v = self.b.viewer()
+        v.raw('{"op":"video","cam":0,"on":true}')
+        self.assertEqual(v.wait(event("video"))["state"], "rejected")           # no session yet
+        v.raw(json.dumps({"op": "start", "sources": [GATE, None]}))
+        v.wait(event("ready"))
+        v.raw('{"op":"video","cam":1,"on":true}')
+        r = v.wait(event("video", cam=1))
+        self.assertEqual(r["state"], "rejected")                                # a slot that takes pushed video
+        self.assertIn("pushed", r["detail"])
+        v.raw('{"op":"video","cam":7,"on":true}')
+        self.assertEqual(v.wait(event("video", cam=7))["state"], "rejected")    # no such slot
+        self.assertEqual([c for c in self.b.controls() if c.startswith("V 1") or c.startswith("V 7")], [])
+        v.wait(result(0))
+
+    def test_camera_change_ends_video(self):
+        v = self.start()
+        n0 = len(self.b.controls())
+        v.raw('{"op":"video","cam":0,"on":true}')
+        v.wait(event("video", cam=0, state="on"))
+        v.wait(binary)
+        v.raw(json.dumps({"op": "camera", "cam": 0, "url": LOBBY}))
+        off = v.wait(event("video", cam=0, state="off"))
+        self.assertIn("changed", off["detail"])
+        mark = v.pos
+        until(lambda: self.b.controls(n0)[-2:] == ["V 0 0", "C 0 " + LOBBY])
+        v.raw(json.dumps({"op": "camera", "cam": 0, "url": None}))
+        self.assertEqual(v.wait(event("camera", cam=0, state="offline"))["detail"], "detached")
+        v.raw('{"op":"video","cam":0,"on":true}')
+        self.assertEqual(v.wait(event("video", cam=0))["state"], "rejected")
+        v.raw('{"op":"camera","cam":Infinity,"url":null}')
+        self.assertEqual(v.wait(event("camera", state="rejected"))["cam"], None)
+        self.assertEqual(v.got(binary, mark), [])
+
+    def test_bad_messages_keep_the_connection(self):
+        v = self.b.viewer()
+        for bad in ('{"op":"start","cams":0}', '{"op":"start","cams":"two"}', '{"op":"start","cams":Infinity}',
+                    '{"op":"start","sources":"rtsp://x"}', '{"op":"start","sources":[5]}',
+                    '{"op":"start","sources":["http://10.0.0.5/"]}', '{"op":"start","zoom":[1]}',
+                    '{"op":"zones","cam":0,"zones":[]}', '{"op":"enroll","cam":0,"track":1,"label":1}'):
+            v.raw(bad)
+            self.assertTrue(v.wait(event("error"))["message"], bad)
+        v.raw(json.dumps({"op": "start", "sources": [GATE, None]}))
+        v.wait(event("ready"))
+        zone = '{"id":1,"pts":[[0,0],[1,0],[1,1]]}'
+        for bad in ("this is not JSON", "[1,2,3]", '"start"', '{"no":"op"}', '{"op":"dance"}', '{"op":5}',
+                    b"\xff\xfe\x00not text",
+                    # zones
+                    '{"op":"zones","zones":[%s]}' % zone, '{"op":"zones","cam":"0","zones":[%s]}' % zone,
+                    '{"op":"zones","cam":2,"zones":[%s]}' % zone, '{"op":"zones","cam":-1,"zones":[%s]}' % zone,
+                    '{"op":"zones","cam":true,"zones":[%s]}' % zone, '{"op":"zones","cam":0}',
+                    '{"op":"zones","cam":0,"zones":5}', '{"op":"zones","cam":0,"zones":[5]}',
+                    '{"op":"zones","cam":0,"zones":[{"pts":[[0,0],[1,0],[1,1]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":"1","pts":[[0,0],[1,0],[1,1]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":0,"pts":[[0,0],[1,0],[1,1]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":256,"pts":[[0,0],[1,0],[1,1]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"pts":[[0,0],[1,0],"x"]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"pts":[[0,0],[1,0],[1]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"pts":[[0,0],[1,0],["a","b"]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"pts":[[NaN,0],[1,0],[1,1]]}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"pts":"abcd"}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"pts":7}]}',
+                    '{"op":"zones","cam":0,"zones":[{"id":1,"name":5,"pts":[[0,0],[1,0],[1,1]]}]}',
+                    # enroll
+                    '{"op":"enroll"}', '{"op":"enroll","cam":0,"label":1}', '{"op":"enroll","cam":0,"track":1}',
+                    '{"op":"enroll","cam":9,"track":1,"label":1}', '{"op":"enroll","cam":0,"track":"1","label":1}',
+                    '{"op":"enroll","cam":0,"track":-1,"label":1}', '{"op":"enroll","cam":0,"track":1,"label":300}',
+                    '{"op":"enroll","cam":0,"track":1,"label":-1}', '{"op":"enroll","cam":0,"track":1,"label":1.5}',
+                    '{"op":"enroll","cam":Infinity,"track":1,"label":1}',
+                    '{"op":"enroll","cam":0,"track":1,"label":1,"name":["a"]}',
+                    # video
+                    '{"op":"video"}', '{"op":"video","cam":0}', '{"op":"video","cam":"0","on":true}',
+                    '{"op":"video","cam":0,"on":"yes"}', '{"op":"video","cam":0,"on":1}'):
+            n0 = v.mark()
+            v.raw(bad)
+            self.assertTrue(v.wait(event("error"))["message"], bad)
+            self.assertEqual(len(v.got(event("error"), n0)), 1, bad)
+        n0 = len(self.b.controls())
+        # binary messages that are no frame of this session are ignored
+        v.raw(struct.pack("<BBHI", 9, 1, 0, 0) + b"\x00\x00\x00\x01\x65", op=2)
+        v.raw(b"\x01\x02\x03", op=2)
+        v.raw(struct.pack("<BBHI", 0, 1, 0, 0) + b"\x00\x00\x00\x01\x65", op=2)      # slot 0 is a network camera
+        # and the connection still works: a pushed frame, zones, results
+        v.raw(struct.pack("<BBHI", 1, 1, 0, 4242) + b"\x00\x00\x00\x01\x65\x88", op=2)
+        self.assertEqual(v.wait(result(1))["seq"], 4242)
+        v.raw(json.dumps({"op": "zones", "cam": 0, "zones": [LEFT, RIGHT]}))
+        self.assertEqual(v.wait(event("zones", cam=0))["count"], 2)
+        v.wait(result(0))
+        self.assertEqual([c.split()[:3] for c in self.b.controls(n0)], [["Z", "0", "2"]])   # nothing bad got through
+        self.assertEqual(self.b.session()["state"], "running")
+
+    def test_zones_and_names(self):
+        v = self.b.viewer()
+        v.raw(json.dumps({"op": "start", "sources": [{"url": GATE, "id": "gate"}]}))
+        v.wait(event("ready"))
+        t0 = int(time.time())
+        v.raw(json.dumps({"op": "zones", "cam": 0, "zones": [LEFT, RIGHT, {"id": 9, "pts": [[0, 0], [1, 1]]}]}))
+        self.assertEqual(v.wait(event("zones", cam=0))["count"], 2)             # two corners are no zone
+        self.assertEqual(self.b.controls()[-1], "Z 0 2 1 4 0.00000 0.00000 0.50000 0.00000 0.50000 1.00000 0.00000 "
+                         "1.00000 2 4 0.50000 0.00000 1.00000 0.00000 1.00000 1.00000 0.50000 1.00000")
+        r = v.wait(lambda m: result(0)(m) and all(b[7] for b in m["b"]))
+        for b in r["b"]:
+            self.assertEqual(b[7], 1 if (b[0] + b[2]) / 2 < 640 else 2)
+        v.raw(json.dumps({"op": "enroll", "cam": 0, "track": 1, "label": 7, "name": " Asha "}))
+        self.assertEqual(v.wait(event("enrolled"))["label"], 7)
+        v.raw(json.dumps({"op": "enroll", "cam": 0, "track": 99, "label": 8, "name": "Ghost"}))
+        v.raw(json.dumps({"op": "enroll", "cam": 0, "track": 2, "label": 8}))
+        v.wait(event("enroll_failed", track=99))
+        v.wait(lambda m: result(0)(m) and [b[6] for b in m["b"]] == [7, 8])
+        recs = until(lambda: [r for r in self.b.get(f"/presence?since={t0}&cam=gate")[1] if "Asha" in r["Users"]])
+        self.assertIn(recs[0]["ZoneID"], ("1", "2"))
+        time.sleep(1.2)
+        users = {u for r in self.b.get(f"/presence?since={t0}")[1] for u in r["Users"]}
+        self.assertEqual(users, {"Asha", "user_8"})             # a name counts only if its face was stored
+        self.assertEqual(v.got(event("zones_set")) + v.got(event("name")), [])  # those are for a standing session
+
+
+class Standing(unittest.TestCase):
+    """FP_CAMERAS: the bridge runs the session, every WebSocket is a viewer."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.t0 = int(time.time())
+        cls.b = Bridge(cameras=[{"id": "gate", "url": GATE, "zones": [LEFT, RIGHT]}, {"url": LOBBY}],
+                       env={"FAKE_LEAK": "1"})
+        try:        # before any client connects: the session runs and GET /presence fills
+            cls.early = until(lambda: cls.b.get(f"/presence?since={cls.t0}")[1], 15)
+        except AssertionError:
+            cls.b.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        text = cls.b.close()
+        assert SECRET not in text and "10.0.0.5" not in text, "the bridge's log names a camera address"
+        assert "Traceback" not in text, text
+
+    def tearDown(self):
+        self.b.hang_up()
+
+    def test_presence_fills_with_no_client(self):
+        self.assertEqual({r["CamID"] for r in self.early}, {"gate", "1"})
+        self.assertEqual({r["ZoneID"] for r in self.early if r["CamID"] == "gate"}, {"1", "2"})    # zones of the file
+        for stamp in {r["Time_stamp"] for r in self.early}:        # two faces a second, in one zone or the other
+            gate = [r for r in self.early if (r["CamID"], r["Time_stamp"]) == ("gate", stamp)]
+            self.assertEqual(sum(r["Unknown"] for r in gate), 2)
+        self.assertEqual(self.b.controls()[:2], ["C 0 " + GATE, "C 1 " + LOBBY])
+        self.assertTrue(self.b.controls()[2].startswith("Z 0 2 1 4 0.00000 0.00000 0.50000"))
+
+    def test_viewer_gets_session_then_results(self):
+        v = self.b.viewer()
+        v.wait(result(0))
+        v.wait(result(1))
+        s = v.msgs[0]
+        self.assertEqual((s["event"], s["standing"], s["ready"], s["cams"]), ("session", True, True, 2))
+        self.assertEqual([(c["cam"], c["id"], c["state"], c["w"], c["h"], c["codec"]) for c in s["cameras"]],
+                         [(0, "gate", "online", 1280, 720, "h264"), (1, "1", "online", 1280, 720, "h264")])
+        self.assertEqual(s["zones"]["0"], [dict(LEFT, pts=[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]),
+                                           dict(RIGHT, pts=[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]])])
+        self.assertNotIn("rtsp", json.dumps(s))
+        self.assertEqual(len(v.got(event("session"))), 1)
+        r = self.b.session()
+        self.assertEqual((r["state"], r["standing"], r["restarts"], r["ok"]), ("running", True, 0, True))
+
+    def test_start_stop_camera_are_refused(self):
+        v = self.b.viewer()
+        v.wait(event("session"))
+        for refused in ({"op": "start", "cams": 1}, {"op": "stop"}, {"op": "camera", "cam": 0, "url": None},
+                        {"op": "camera", "cam": 0, "url": LOBBY}):
+            v.raw(json.dumps(refused))
+            self.assertIn("fixed list", v.wait(event("error"))["message"])
+        v.raw(struct.pack("<BBHI", 0, 1, 0, 7) + b"\x00\x00\x00\x01\x65", op=2)    # a viewer cannot push video
+        v.wait(result(0))
+        self.assertEqual(self.b.session()["state"], "running")
+        self.assertEqual([c for c in self.b.controls() if c.startswith("C")], ["C 0 " + GATE, "C 1 " + LOBBY])
+        self.assertEqual(v.got(event("stopped")), [])
+
+    def test_two_viewers_and_one_leaves(self):
+        a, b = self.b.viewer(), self.b.viewer()
+        for v in (a, b):
+            v.wait(event("session"))
+            v.wait(result(0))
+            v.wait(result(1))
+        n = self.b.session()["results_out"]
+        a.close()
+        time.sleep(0.5)
+        s = self.b.session()
+        self.assertEqual(s["state"], "running")
+        self.assertGreater(s["results_out"], n)
+        mark = b.mark()
+        time.sleep(0.5)
+        self.assertGreater(len(b.got(result(), mark)), 15)      # 2 cameras x 30 a second
+        self.assertEqual(self.b.session()["restarts"], 0)
+        self.assertNotIn("Q", self.b.controls())
+
+    def test_zones_reach_every_viewer(self):
+        a, b = self.b.viewer(), self.b.viewer()
+        a.wait(event("session"))
+        b.wait(event("session"))
+        a.raw(json.dumps({"op": "zones", "cam": 1, "zones": [dict(RIGHT, name="  Till  "), LEFT]}))
+        want = [{"id": 2, "pts": [[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]], "name": "Till"},
+                {"id": 1, "pts": [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]], "name": "Door"}]
+        for v in (a, b):
+            self.assertEqual(v.wait(event("zones_set", cam=1))["zones"], want)
+        for v in (a, b):
+            self.assertEqual(v.wait(event("zones", cam=1))["count"], 2)        # fastpipe's own answer, to everybody
+        b.wait(lambda m: result(1)(m) and all(x[7] for x in m["b"]))
+        c = self.b.viewer()
+        self.assertEqual(c.wait(event("session"))["zones"]["1"], want)
+        t0 = int(time.time())
+        until(lambda: [r for r in self.b.get(f"/presence?since={t0}&cam=1")[1] if r["ZoneID"] in ("1", "2")])
+        a.raw('{"op":"zones","cam":1,"zones":[]}')                              # cleared for everybody
+        self.assertEqual(b.wait(event("zones_set", cam=1))["zones"], [])
+        self.assertNotIn("1", self.b.viewer().wait(event("session"))["zones"])
+
+    def test_names_reach_every_viewer(self):
+        a, b = self.b.viewer(), self.b.viewer()
+        a.wait(event("session"))
+        b.wait(event("session"))
+        t0 = int(time.time())
+        a.raw(json.dumps({"op": "enroll", "cam": 0, "track": 2, "label": 5, "name": "alice"}))
+        for v in (a, b):
+            v.wait(event("enrolled", cam=0, track=2, label=5))
+            self.assertEqual(v.wait(event("name"))["name"], "alice")
+        b.raw(json.dumps({"op": "enroll", "cam": 0, "track": 77, "label": 6, "name": "bob"}))
+        for v in (a, b):
+            v.wait(event("enroll_failed", label=6))
+        b.raw(json.dumps({"op": "enroll", "cam": 1, "track": 1, "label": 9}))          # no name: no name event
+        a.wait(event("enrolled", label=9))
+        time.sleep(0.3)
+        self.assertEqual([(m["label"], m["name"]) for m in a.got(event("name"))], [(5, "alice")])
+        self.assertEqual(self.b.viewer().wait(event("session"))["names"], {"5": "alice"})
+        until(lambda: [r for r in self.b.get(f"/presence?since={t0}&cam=gate")[1] if "alice" in r["Users"]])
+
+    def test_video_for_viewers(self):
+        a, b = self.b.viewer(), self.b.viewer()
+        a.wait(event("session"))
+        b.wait(event("session"))
+        n0 = len(self.b.controls())
+        a.raw('{"op":"video","cam":0,"on":true}')
+        a.wait(event("video", cam=0, state="on"))
+        b.raw('{"op":"video","cam":0,"on":true}')
+        b.wait(event("video", cam=0, state="on"))
+        pa = a.wait(binary)
+        head, frames = parse_piece(pa)
+        self.assertEqual((head["cam"], head["codec"], head["n"]), (0, 1, len(frames)))
+        until(lambda: pa in b.got(binary))                      # the same bytes to both
+        a.raw('{"op":"video","cam":0,"on":false}')
+        a.wait(event("video", cam=0, state="off"))
+        mark = a.pos
+        b.wait(binary)
+        parse_piece(b.wait(binary))
+        self.assertEqual(a.got(binary, mark), [])
+        self.assertEqual([c for c in self.b.controls(n0) if c.startswith("V")], ["V 0 1"])     # still one subscriber
+        b.close()                                               # the last subscriber goes away
+        until(lambda: [c for c in self.b.controls(n0) if c.startswith("V")] == ["V 0 1", "V 0 0"])
+        until(lambda: self.b.pieces() == [])
+        a.wait(result(0))
+        self.assertEqual(a.got(lambda m: isinstance(m, dict) and "file" in m), [])
+
+    def test_viewers_come_and_go(self):
+        n0, errors = len(self.b.controls()), []
+
+        def churn(k):
+            try:
+                for i in range(6):
+                    v, cam = Viewer(self.b.port), (k + i) % 2
+                    try:
+                        v.wait(event("session"))
+                        v.raw(json.dumps({"op": "video", "cam": cam, "on": True}))
+                        if i % 2:
+                            v.raw(json.dumps({"op": "zones", "cam": 1, "zones": [LEFT] if k % 2 else []}))
+                        v.wait(result(cam))
+                        if i % 3 == 0:
+                            v.raw(json.dumps({"op": "video", "cam": cam, "on": False}))
+                        time.sleep(0.05 * (k % 4))
+                    finally:
+                        v.close()
+            except Exception as e:
+                errors.append(repr(e))
+
+        threads = [threading.Thread(target=churn, args=(k,), daemon=True) for k in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errors, [])
+        v = self.b.viewer()
+        v.wait(event("session"))
+        v.raw('{"op":"zones","cam":1,"zones":[]}')
+        v.wait(event("zones_set", cam=1))
+        for cam in (0, 1):      # a relay went on with a camera's first subscriber and off with its last, in that order
+            def relay():
+                lines = [c for c in self.b.controls(n0) if c.startswith(f"V {cam} ")]
+                return lines if lines and lines[-1] == f"V {cam} 0" else None
+            lines = until(relay)
+            self.assertEqual(lines, [f"V {cam} 1", f"V {cam} 0"] * (len(lines) // 2))
+            v.wait(result(cam))
+        until(lambda: self.b.pieces() == [])
+        r = self.b.session()
+        self.assertEqual((r["state"], r["restarts"]), ("running", 0))
+        time.sleep(1.2)
+        self.assertEqual(v.got(binary), [])
+
+    def test_bad_messages_from_a_viewer(self):
+        v = self.b.viewer()
+        v.wait(event("session"))
+        for bad in ("nonsense", '{"op":"zones","cam":5,"zones":[]}', '{"op":"zones","cam":0,"zones":{}}',
+                    '{"op":"enroll","cam":0,"track":1,"label":"x"}', '{"op":"video","cam":0,"on":null}'):
+            v.raw(bad)
+            self.assertTrue(v.wait(event("error"))["message"])
+        v.raw('{"op":"video","cam":5,"on":true}')
+        self.assertEqual(v.wait(event("video", cam=5))["state"], "rejected")
+        v.wait(result(1))
+        self.assertEqual(self.b.session()["state"], "running")
+
+    def test_no_address_reaches_a_viewer(self):
+        v = self.b.viewer()
+        v.wait(result(0))
+        self.assertNotIn(SECRET, json.dumps(v.got(lambda m: isinstance(m, dict))))
+        self.assertNotIn(SECRET, json.dumps(self.b.get("/readyz")[1]))
+        self.assertIn("C 0 " + GATE, self.b.controls())         # the fake did get it, and named it on stderr
+
+
+class Restart(unittest.TestCase):
+    """FP_CAMERAS: fastpipe ends and is started again."""
+
+    def bridge(self, cameras, **env):
+        b = Bridge(cameras=cameras, env=env)
+
+        def close():
+            text = b.close()
+            self.assertNotIn(SECRET, text)
+            self.assertNotIn("Traceback", text)
+
+        self.addCleanup(close)
+        return b
+
+    def test_killed_pipeline_comes_back_with_its_settings(self):
+        b = self.bridge([{"id": "gate", "url": GATE, "zones": [LEFT]}, {"id": "lobby", "url": LOBBY}], FAKE_LEAK="1")
+        v = b.viewer()
+        self.assertTrue(until(lambda: v.msgs and v.msgs[0])["standing"])
+        v.wait(result(1))
+        v.raw('{"op":"video","cam":1,"on":true}')
+        v.wait(event("video", cam=1, state="on"))
+        v.raw(json.dumps({"op": "zones", "cam": 1, "zones": [RIGHT]}))
+        v.wait(event("zones", cam=1))
+        v.raw(json.dumps({"op": "enroll", "cam": 0, "track": 1, "label": 3, "name": "carol"}))
+        v.wait(event("name", label=3, name="carol"))
+        parse_piece(v.wait(binary))
+        t0 = int(time.time())
+        until(lambda: [r for r in b.get(f"/presence?since={t0}&cam=gate")[1] if "carol" in r["Users"]])
+        n0 = len(b.controls())
+        with open(b.pidfile) as f:
+            pid = int(f.read())
+        t_kill = time.monotonic()
+        os.kill(pid, signal.SIGKILL)
+        stopped = v.wait(event("stopped"))
+        self.assertEqual((stopped["code"], stopped["restart_s"]), (-signal.SIGKILL, 2))
+        s = v.wait(event("session"))
+        self.assertEqual((s["ready"], s["names"], sorted(s["zones"])), (False, {}, ["0", "1"]))
+        self.assertEqual([c["state"] for c in s["cameras"]], ["offline", "offline"])
+        code, body = b.get("/readyz")
+        r = body["checks"]["session"]
+        self.assertEqual((code, r["ok"], r["state"], r["standing"], r["restarts"]), (503, False, "restarting", True, 1))
+        self.assertIn("session", body["failed"])
+        self.assertIn("exited with code -9", r["detail"])
+        # a viewer that connects while fastpipe is down is told so, and may already set things
+        w = b.viewer()
+        self.assertEqual(w.wait(event("session"))["ready"], False)
+        w.raw(json.dumps({"op": "enroll", "cam": 0, "track": 1, "label": 1}))
+        self.assertIn("not running", w.wait(event("error"))["message"])
+        w.raw(json.dumps({"op": "zones", "cam": 0, "zones": [LEFT, RIGHT]}))
+        self.assertEqual(len(v.wait(event("zones_set", cam=0))["zones"]), 2)
+        self.assertEqual(v.wait(event("ready"))["cams"], 2)
+        self.assertGreater(time.monotonic() - t_kill, 1.9)                      # it waited its 2 s
+        v.wait(event("camera", cam=1, state="online"))
+        parse_piece(v.wait(binary))                                             # the video relay is on again
+        self.assertEqual({(m["cam"], m["count"]) for m in until(lambda: len(v.got(event("zones"))) >= 3 and
+                                                               v.got(event("zones")))[-2:]}, {(0, 2), (1, 1)})
+        after = [c.split()[:3] for c in b.controls(n0)]
+        self.assertEqual(after[:5], [["C", "0", GATE], ["C", "1", LOBBY], ["Z", "0", "2"], ["Z", "1", "1"],
+                                     ["V", "1", "1"]])
+        r = b.session()
+        self.assertEqual((r["ok"], r["state"], r["restarts"]), (True, "running", 1))
+        self.assertEqual(b.viewer().wait(event("session"))["names"], {})
+        t1 = int(time.time()) + 1
+        time.sleep(4.2)                     # the seconds from t1 on are finished: nobody is called carol any more
+        recs = b.get(f"/presence?since={t1}&cam=gate")[1]
+        self.assertTrue(recs)
+        self.assertEqual({u for r in recs for u in r["Users"]}, set())
+        text = json.dumps(v.got(lambda m: isinstance(m, dict)))
+        self.assertNotIn(SECRET, text)
+        self.assertIn("address hidden", text)                   # the fake named the address; the bridge blanked it
+
+    def test_set_before_the_pipeline_is_ready(self):
+        b = self.bridge([{"url": GATE, "zones": [LEFT]}, {"url": LOBBY}], FAKE_READY_DELAY_S="1.5")
+        v = b.viewer()
+        s = v.wait(event("session"))
+        self.assertEqual((s["ready"], [c["state"] for c in s["cameras"]]), (False, ["connecting", "connecting"]))
+        r = b.session()
+        self.assertEqual((r["ok"], r["state"], r["standing"], r["restarts"]), (True, "starting", True, 0))
+        v.raw('{"op":"video","cam":1,"on":true}')
+        v.wait(event("video", cam=1, state="on"))
+        v.raw(json.dumps({"op": "zones", "cam": 1, "zones": [LEFT, RIGHT]}))
+        v.wait(event("zones_set", cam=1))
+        self.assertEqual(b.controls(), [])                      # nothing is handed over before fastpipe is ready
+        v.wait(event("ready"), 15)
+        v.wait(event("camera", cam=1, state="online"))
+        parse_piece(v.wait(binary))
+        self.assertEqual([c.split()[:3] for c in b.controls()],
+                         [["C", "0", GATE], ["C", "1", LOBBY], ["Z", "0", "1"], ["Z", "1", "2"], ["V", "1", "1"]])
+        self.assertEqual(len(v.got(event("session"))), 1)       # ready is what says the pipeline is up
+
+    def test_waits_get_longer(self):
+        b = self.bridge([{"url": LOBBY}], FAKE_EXIT_AFTER_S="0.4")
+        v = b.viewer()
+        first = v.wait(event("stopped"), 15)
+        self.assertEqual((first["code"], first["restart_s"]), (3, 2))
+        self.assertEqual(v.wait(event("stopped"), 15)["restart_s"], 4)
+        self.assertEqual(b.session()["restarts"], 2)
+        self.assertEqual(len(v.got(event("session"))), 3)       # at the start, and after each stop
+
+    def test_wait_is_short_again_after_a_good_run(self):
+        b = self.bridge([{"url": LOBBY}], FAKE_EXIT_AFTER_S="1.5", FP_RESTART_OK_S="0.5")
+        v = b.viewer()
+        self.assertEqual([v.wait(event("stopped"), 15)["restart_s"] for _ in range(2)], [2, 2])
+
+    def test_pipeline_that_cannot_start(self):
+        b = self.bridge([{"url": LOBBY}], FP_BIN="/nonexistent/build/fastpipe")
+        v = b.viewer()
+        self.assertEqual(v.wait(event("session"))["ready"], False)
+        r = until(lambda: b.session()["restarts"] >= 1 and b.session())
+        self.assertEqual((r["ok"], r["state"], r["standing"]), (False, "restarting", True))
+        self.assertIn("could not be started", r["detail"])
+        self.assertEqual(b.get("/healthz")[0], 200)
+
+    def test_after_the_self_check(self):
+        b = self.bridge([{"url": LOBBY}], FP_SELFCHECK="1")
+        v = b.viewer()
+        v.wait(result(0))
+        checks = b.get("/readyz")[1]["checks"]
+        self.assertEqual(checks["selfcheck"]["state"], "passed")
+        self.assertEqual((checks["session"]["state"], checks["session"]["restarts"]), ("running", 0))
+
+
+class SlowViewer(unittest.TestCase):
+    def test_slow_viewer_is_closed_and_holds_nobody_up(self):
+        d = tempfile.mkdtemp(prefix="fph264")
+        self.addCleanup(shutil.rmtree, d, True)
+        make_h264(os.path.join(d, "big.h264"), gops=1, gop=30, size=400_000)       # 12 MB a second
+        b = Bridge(cameras=[{"url": LOBBY}], env={"FAKE_H264": os.path.join(d, "big.h264")})
+        self.addCleanup(b.close)
+        good = b.viewer()
+        good.wait(result(0))
+        slow = rtsp_session.WS("127.0.0.1", b.port)     # takes the video and never reads from its socket
+        self.addCleanup(slow.s.close)
+        slow.send({"op": "video", "cam": 0, "on": True})
+        until(lambda: "V 0 1" in b.controls())
+        t0, mark = time.monotonic(), good.mark()
+        until(lambda: "V 0 0" in b.controls(), 60, 0.2)         # closed: its subscription ended with it
+        took = time.monotonic() - t0
+        rate = len(good.got(result(0), mark)) / took
+        self.assertGreater(rate, 24, f"{rate:.1f} results a second reached the other viewer in those {took:.1f} s")
+        self.assertIn("did not keep up", b.log())
+        self.assertEqual(good.got(binary), [])
+        until(lambda: b.pieces() == [])
+        self.assertEqual(b.session()["state"], "running")
+        good.wait(result(0))
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe to make a clip")
+class RealVideo(unittest.TestCase):
+    def test_pieces_of_a_real_clip_decode(self):
+        d = tempfile.mkdtemp(prefix="fph264")
+        self.addCleanup(shutil.rmtree, d, True)
+        clip = os.path.join(d, "clip.h264")
+        made = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30", "-t", "3",
+                               "-c:v", "libx264", "-g", "15", "-bf", "0", "-pix_fmt", "yuv420p", "-f", "h264", clip],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if made.returncode != 0 or not os.path.getsize(clip):
+            self.skipTest("this ffmpeg cannot encode H.264: " + made.stdout.decode(errors="replace")[:200])
+        b = Bridge(env={"FAKE_H264": clip})
+        self.addCleanup(b.close)
+        v = b.viewer()
+        v.raw(json.dumps({"op": "start", "sources": [LOBBY]}))
+        v.wait(event("ready"))
+        v.raw('{"op":"video","cam":0,"on":true}')
+        frames = []
+        while len(frames) < 75:
+            frames += parse_piece(v.wait(binary))[1]
+        first = next(i for i, f in enumerate(frames) if f[1])       # a decoder starts at a key frame
+        frames = frames[first:]
+        with open(os.path.join(d, "got.h264"), "wb") as f:
+            f.write(b"".join(data for _, _, data in frames))
+        probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                "stream=nb_read_frames,width,height", "-of", "csv=p=0", os.path.join(d, "got.h264")],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(probe.stderr.decode(errors="replace").strip(), "")     # no decoding error
+        self.assertEqual(probe.stdout.decode().strip(), f"320,240,{len(frames)}")
+
+
+class BadCameraFile(unittest.TestCase):
+    """A camera list that cannot be used: the bridge ends at once, says why, and does not print an address."""
+
+    def refused(self, cameras, env=None):
+        b = Bridge(cameras=cameras, env=env, wait=False)
+        try:
+            code = b.proc.wait(15)
+        finally:
+            text = b.close()
+        self.assertNotEqual(code, 0, text)
+        self.assertIn("FP_CAMERAS", text)
+        self.assertNotIn("Traceback", text)
+        for part in (SECRET, "10.0.0.5", "/s1"):         # the message may show what an address looks like, not this one
+            self.assertNotIn(part, text)
+        return text
+
+    def test_not_json(self):
+        self.assertIn("not JSON", self.refused('[{"url": "%s"' % GATE))
+
+    def test_address_with_a_blank(self):
+        self.assertIn("camera 1", self.refused([{"url": LOBBY}, {"url": GATE + " x", "id": "gate"}]))
+
+    def test_not_rtsp(self):
+        self.assertIn("camera 0", self.refused([{"url": GATE.replace("rtsp", "http")}]))
+
+    def test_no_address(self):
+        self.refused([{"id": "gate"}])
+        self.refused([GATE])
+        self.refused({"url": GATE})
+
+    def test_bad_zones(self):
+        self.assertIn("zones", self.refused([{"url": GATE, "zones": [{"id": 1, "pts": [[0, 0], [1, 0], ["x", 1]]}]}]))
+        self.refused([{"url": GATE, "zones": "all"}])
+
+    def test_bad_id(self):
+        self.refused([{"url": GATE, "id": 5}])
+        self.assertIn("another camera", self.refused([{"url": GATE, "id": "a"}, {"url": LOBBY, "id": "a"}]))
+        self.assertIn("another camera", self.refused([{"url": GATE, "id": "1"}, {"url": LOBBY}]))
+
+    def test_too_many_or_none(self):
+        self.assertIn("1 to 16", self.refused([{"url": GATE}] * 17))
+        self.assertIn("1 to 2", self.refused([{"url": GATE, "id": str(i)} for i in range(3)], {"FP_MAX_CAMS": "2"}))
+        self.refused([])
+
+    def test_missing_file(self):
+        self.assertIn("cannot read", self.refused(None, {"FP_CAMERAS": "/nonexistent/cameras.json"}))
+
+
+class Parts(unittest.TestCase):
+    """Parts of bridge.py on their own."""
+
+    def client(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        return bridge.Client(bridge.WS(a.makefile("rb"), a)), b
+
+    def test_full_queue_closes_the_client(self):
+        c, peer = self.client()             # the peer never reads
+        piece = bytes(1 << 20)
+        for _ in range(200):
+            c.send_binary(piece)
+            if c.closed:
+                break
+        self.assertTrue(c.closed and c.slow)
+        self.assertLessEqual(c.bytes, 0)
+        c2, peer2 = self.client()
+        for i in range(bridge.SENDQ_MSGS + 50):     # small messages: the count is the limit
+            c2.send("x" * 4096)
+        self.assertTrue(c2.closed and c2.slow)
+
+    def test_client_that_reads_gets_everything_in_order(self):
+        c, peer = self.client()
+        got = bytearray()
+
+        def read():
+            while True:
+                d = peer.recv(1 << 16)
+                if not d:
+                    return
+                got.extend(d)
+
+        t = threading.Thread(target=read, daemon=True)
+        t.start()
+        c.send("first")
+        c.send_binary(b"\x00\x01" * 40000)
+        c.send("last")
+        until(lambda: got.endswith(b"\x81\x04last"))
+        self.assertFalse(c.closed)
+        self.assertTrue(got.startswith(b"\x81\x05first\x82\x7f" + struct.pack(">Q", 80000) + b"\x00\x01"))
+        c.close()
+        t.join(5)
+        self.assertFalse(t.is_alive())      # closing the client shut the connection
+
+    def test_video_piece_is_read_only_inside_the_pipes_folder(self):
+        d = tempfile.mkdtemp(prefix="fppipes")
+        self.addCleanup(shutil.rmtree, d, True)
+        pipes, outside = os.path.join(d, "pipes"), os.path.join(d, "outside.fpv")
+        os.makedirs(os.path.join(pipes, "sub"))
+        old = bridge.PIPES, bridge.VIDEO_MAX, bridge.log
+        self.addCleanup(lambda: setattr(bridge, "PIPES", old[0]) or setattr(bridge, "VIDEO_MAX", old[1])
+                        or setattr(bridge, "log", old[2]))
+        bridge.PIPES, bridge.VIDEO_MAX, bridge.log = pipes, 1000, lambda *a: None
+        got = []
+
+        class Taker:
+            def send_binary(self, data):
+                got.append(data)
+
+        s = bridge.Session(2, None)         # not started: only its handling of a video line is used
+        s.video[0] = {Taker()}
+
+        def piece(path, cam=0):
+            s._video_piece(json.dumps({"event": "video", "cam": cam, "file": path, "seq": 0, "n": 1, "key": 1}))
+            sent, got[:] = list(got), []
+            return sent
+
+        def write(path, data=b"FPV1 and the rest"):
+            with open(path, "wb") as f:
+                f.write(data)
+            return path
+
+        inside = os.path.join(pipes, "cam0.0.fpv")
+        self.assertEqual(piece(write(inside)), [b"FPV1 and the rest"])         # sent as it is, then deleted
+        self.assertFalse(os.path.exists(inside))
+        self.assertEqual(piece(write(inside), cam=1), [])                       # nobody takes camera 1: only deleted
+        self.assertFalse(os.path.exists(inside))
+        self.assertEqual(piece(write(inside, bytes(1000))), [])                 # too large: only deleted
+        self.assertFalse(os.path.exists(inside))
+        self.assertEqual(piece(write(inside, bytes(999))), [bytes(999)])
+        self.assertEqual(piece(inside), [])                                     # gone already: nothing happens
+        write(outside)
+        os.symlink(outside, os.path.join(pipes, "link.fpv"))
+        os.mkfifo(os.path.join(pipes, "cam0.h264"))
+        for path in (outside, os.path.join(pipes, "..", "outside.fpv"), os.path.join(pipes, "link.fpv"),
+                     os.path.join(pipes, "cam0.h264"), os.path.join(pipes, "sub"), pipes, "outside.fpv", "", 5, None):
+            self.assertEqual(piece(path), [], path)                             # not read, and not deleted
+        self.assertEqual(sorted(os.listdir(pipes)), ["cam0.h264", "link.fpv", "sub"])
+        with open(outside, "rb") as f:
+            self.assertEqual(f.read(), b"FPV1 and the rest")
+        s._video_piece('{"event":"video"}')
+        s._video_piece('{"event":"video","cam":"0","file":"%s"}' % write(inside))
+        self.assertTrue(os.path.exists(inside))
+        self.assertEqual(got, [])
+
+    def test_zone_defs(self):
+        self.assertEqual(bridge.zone_defs([{"id": 3, "name": " A ", "pts": [[-1, 0], [2, 0.123456789], [1, 1]]},
+                                           {"id": 4, "pts": [[0, 0], [1, 1]]}]),
+                         [{"id": 3, "pts": [[0.0, 0.0], [1.0, 0.12346], [1.0, 1.0]], "name": "A"}])
+        self.assertEqual(bridge.zone_defs([]), [])
+        for bad in (None, {}, "x", [1], [{"id": True, "pts": [[0, 0], [1, 0], [1, 1]]}],
+                    [{"id": 1, "pts": [[0, 0], [1, 0], [float("inf"), 1]]}],
+                    [{"id": 1, "pts": [[0, 0], [1, 0], [10 ** 400, 1]]}]):
+            with self.assertRaises(ValueError):
+                bridge.zone_defs(bad)
+        line = bridge.zones_line({"cam": 2, "zones": bridge.zone_defs([LEFT])})
+        self.assertEqual(line, bridge.zones_line({"cam": 2, "zones": [LEFT]}))     # the same line as before
+
+    def test_no_address(self):
+        self.assertEqual(bridge.no_address(f'cannot open {GATE}: refused, "rtsps://a:b@h/x" too'),
+                         'cannot open rtsp://(address hidden) refused, "rtsp://(address hidden)" too')
+        self.assertEqual(bridge.no_address("nothing to hide"), "nothing to hide")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

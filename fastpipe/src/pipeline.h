@@ -67,13 +67,15 @@ struct Config {
     int boxeval = 0;          // accuracy mode: N frames through the real GPU pipeline, skipped boxes vs detecting every frame
     int dump = 0;             // validation mode: N frames of camera 0, all faces, write results
     std::string dump_path = "dump.bin";
-    // live mode: cameras arrive as H.264 on one pipe each ({r} = camera index); results leave as JSON lines on stdout
+    // live mode: cameras arrive as H.264 on one pipe each ({r} = camera index), or are read from a network address
+    // given later on stdin (C <cam> <url>); results leave as JSON lines on stdout
     std::string live;
     // < 1: the detector sees the frame shrunk by this factor (padded to its input size). For close-up cameras: the
     // detector stops responding to faces wider than about 200 px of its 640 px input, i.e. 400 px of a 720p frame.
     float det_zoom = 1.0f;
     int live_w = 1280, live_h = 720;
     double live_fps = 30;
+    std::string live_video;     // folder for the video pieces of network cameras ("" = no video relay)
 };
 
 // Host buffer that the GPU reads or writes: zero-copy mapped memory, or pinned host + device copy.
@@ -158,6 +160,8 @@ struct Row {
 struct Cam {
     CamSource src;
     uint8_t* zone_mask = nullptr;   // device, w x h labels
+    std::vector<std::pair<int, std::vector<float>>> zone_def;   // live: the zones as given (0..1), kept to redraw the
+                                                                // mask when the camera's frame size changes
     int64_t zone_count[8] = {};      // faces seen per zone (presence counting)
     double ratio = 1.0;
     int64_t last = -1;       // last frame id taken (or skipped as not due)
@@ -185,6 +189,9 @@ public:
     std::string eval_boxes(int frames);   // skipped-box accuracy of the unified pipeline on one clip
     void run_live(int n);                 // n live cameras until stdin closes; control lines on stdin, results on stdout
     void on_frame() override;
+    void on_camera(int cam, const CamStatus& st) override;
+    void on_video(int cam, const VideoPiece& p) override;
+    bool on_format(CamSource* src, int w, int h, double fps) override;
 
 private:
     void sched_loop();
@@ -207,6 +214,8 @@ private:
     void emit_live(DetCtx* c, double now);
     // zones: (label 1..255, polygon as x0 y0 x1 y1 ... in 0..1 of the frame); later zones lie on top of earlier ones
     void set_zones(int cam, const std::vector<std::pair<int, std::vector<float>>>& zones);
+    void draw_zones(Cam* c);              // rasterise c->zone_def into c->zone_mask at the camera's current size
+    std::mutex zones_m_;                  // zone_def and zone_mask (control thread and the camera's decode thread)
     void sample_gpu();
 
     const Config& cfg_;

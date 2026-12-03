@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(128) prep_det_kernel(const DetBatch b, const T
     const int x0 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (oy >= DET_H || x0 >= DET_W) return;
     const FrameRef f = td ? td->det.f[i] : b.f[i];     // unified pipeline: per-batch parameters come from device memory
-    const Letterbox lb = td ? td->det.lb : b.lb;
+    const Letterbox lb = td ? td->det.lbf[i] : b.lb;
     constexpr int PLANE = DET_H * DET_W;
     constexpr float K = 1.f / 255.f;
     __align__(16) __half R[8], G[8], B[8];
@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(256) decode_nms_kernel(const __half* __restric
     const int img = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
     if (td) {
         if (img >= td->det.n) return;
-        lb = td->det.lb;
+        lb = td->det.lbf[img];
     }
     const __half* d = det + (size_t)img * 5 * A;
     if (tid == 0) s_count = 0;
@@ -260,7 +260,7 @@ __global__ void __launch_bounds__(256) decode_nms_kernel(const __half* __restric
     // 5. compact output (coalesced float4 stores into host-mapped memory) + zone lookup at the face centre
     const int kn = s_keep;
     const uint8_t* zm = td ? td->zones.m[img] : zones.m[img];
-    const int zpitch = td ? td->zones.pitch : zones.pitch;
+    const int zpitch = td ? lb.w : zones.pitch;     // a zone mask is as wide as its camera's frame
     for (int t = tid; t < kn; t += blockDim.x) {
         const int bi = val[keep[t]];
         const float4 b = make_float4(fminf(fmaxf(sx1[bi], 0.f), (float)lb.w), fminf(fmaxf(sy1[bi], 0.f), (float)lb.h),

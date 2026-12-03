@@ -298,16 +298,56 @@ arrives behind a 16-byte header `{'FPAU', bytes, frame number}` and goes straigh
 timestamp and becomes the frame id, so results can be matched to the sender's frames. One decoder thread per camera;
 capture time is arrival time.
 
+**Network cameras.** `C <cam> <rtsp address>` on stdin makes that camera's decoder thread read the camera itself
+(`VideoDecoder::next_net`: libavformat's RTSP client, over TCP unless `FP_RTSP_TRANSPORT=udp`, then NVDEC through
+FFmpeg's CUDA hwaccel, H.264 or H.265); `C <cam> -` goes back to the pipe. The camera's own size and frame rate are
+taken: the frame ring is re-sized once it is idle (`FrameRing::resize_if_idle`), the zone image is redrawn at the new
+size, and a stated frame rate that is more than 20% off the measured one is corrected (measured over 8 s, starting
+3 s after the first frame, and taken only when the next 8 s give the same rate). A camera that changes its frame
+size while connected is announced again with the new size. A stream that ends, fails or is silent for 5 s is closed
+and opened again after 1, 2, 4, 8, then every 10 s; a connection attempt is given up after 10 s. Frame numbers carry
+on.
+Every change is printed as `{"event":"camera","cam":N,"state":"online"|"offline",...}`. `rtsps://` encrypts the
+stream but does not check the camera's certificate (FFmpeg's default).
+
+**Video out, a second at a time.** With `--live-video <dir>` and `V <cam> 1` on stdin, the decoder thread also keeps
+the compressed frames of a network camera as they came from the camera (no re-encoding, no extra GPU work) and writes
+them about once a second to `<dir>/cam<N>.<k>.fpv`, then prints
+`{"event":"video","cam":N,"file":"...","seq":S,"n":30,"key":1,"bytes":B}`. Each packet is tagged through the decoder
+(packet timestamp = packet id), so every frame in the file carries the number of its result line; frames stay in
+stream order, which is the order a decoder needs (with B-frames the numbers are then out of order). A key frame gets
+the stream's parameter sets put in front of it, so a piece that starts with one can be decoded by itself. A piece is
+closed after 1.0 s, or before a key frame once it is 0.5 s old, or at 240 frames or 6 MB. A file is written under a
+`.tmp` name and renamed, so a reader never sees half of one. Only the newest 4 files of a camera are kept; the
+reader is expected to delete what it has read. A packet whose frame has not left the decoder after 2 s or 32 newer
+packets is passed on without a number. Only H.264 and H.265 are passed on: a camera with another codec that FFmpeg
+can decode gives results but no video. Layout of a file, little-endian: `"FPV1"`,
+u8 camera, u8 codec (1 H.264, 2 H.265), u16 frame count, u16 width, u16 height, u32 frames a second x 1000, f64
+arrival time of the first frame; then per frame u64 number (all ones: no result), u32 bytes, u8 key, 3 zero bytes;
+then the frames in Annex B form, back to back.
+
+**Mixed frame sizes.** `DetBatch.lbf[]` holds one letterbox per frame, so K1 and K2 scale each frame of a batch by its
+own size, and the zone lookup uses each frame's own width as the row pitch. Cameras of different sizes share a batch.
+
 **Live output.** After a tick's graphs, K8 (`gather_rows_kernel`) packs the rows the tick delivered (up to 8 frames
 per camera: box, track id, name, zone) into one block and a single copy brings it to pinned host memory. The track
 thread prints one JSON line per frame on stdout. This is the only per-box data that leaves the GPU.
 
 **Control** (stdin lines): `Z <cam> <zones> {<label> <points> x y ...}` replaces a camera's zones, `E <cam> <track>
 <label>` stores that track's face as gallery row `<label>` (`enroll_kernel`: the embedding of the track's next
-recognition is L2-normalised into the gallery on the GPU and the track is named at once), `Q` stops.
+recognition is L2-normalised into the gallery on the GPU and the track is named at once), `C <cam> <address>`
+attaches a network camera, `V <cam> <0|1>` turns that camera's video pieces off or on, `Q` stops; so does the end of
+stdin. Besides result lines and `camera` and `video` events, stdout carries `{"event":"ready",...}` once the engines
+are loaded, `zones` after each `Z`, and `enrolled` or, when the track gave no face within 8 s, `enroll_failed` after
+each `E`.
 
-**Test page.** `../fastpipe-dev/live/` holds a browser page, a bridge (WebSocket to pipes) and a launcher; see its
-`README.md`.
+**Options of live mode.** `--live <pipe path with {r}>` turns it on; `--counts N` is then the number of cameras.
+`--live-size WxH` (1280x720) and `--live-fps` (30) describe the pushed video, `--det-zoom` (0.1 to 1) shrinks the
+picture for the detector only, and `--live-video <dir>` names the folder for the video pieces.
+
+**Service and test page.** `../fastpipe-dev/live/` holds the service over this interface (WebSocket, IP camera
+commands, video pieces passed on to viewers, a camera list it keeps running by itself, a per-second presence
+summary), a browser page and the tools that tested network cameras; see its `README.md` for what was measured.
 
 ## 13. Recogniser and match thresholds
 

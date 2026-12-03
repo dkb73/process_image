@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # fastpipe and its bridge in one image. Build from the project root:
 #   docker build -f fastpipe-deploy/Dockerfile -t fastpipe:local .
-# Not yet built or run anywhere: see "Tested and not tested" in README.md.
+# Built and run on one GPU machine, with Docker's older builder: see "Tested and not tested" in README.md.
 #
 # The versions follow the machine the pipeline was measured on: Ubuntu 24.04, CUDA 12.6, TensorRT 10.16.
 ARG CUDA_VERSION=12.6.3
@@ -74,7 +74,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin fastpipe \
 
 COPY --from=build /src/fastpipe/build/fastpipe /opt/fastpipe/build/fastpipe
 COPY fastpipe/setup/build_engines.sh /opt/fastpipe/setup/build_engines.sh
-COPY fastpipe-dev/live/bridge.py fastpipe-dev/live/index.html /opt/fastpipe-dev/live/
+COPY fastpipe-dev/live/bridge.py fastpipe-dev/live/presence.py fastpipe-dev/live/index.html /opt/fastpipe-dev/live/
 COPY fastpipe-deploy/entrypoint.sh fastpipe-deploy/healthcheck.py /opt/fastpipe-deploy/
 # A separate chmod, not COPY --chmod: that flag needs BuildKit, and this file should also build with Docker's older
 # builder (the one a plain docker.io install has, without the buildx plugin).
@@ -113,7 +113,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 USER fastpipe
 WORKDIR /opt/fastpipe
 EXPOSE 8765
-# start-period covers the first engine build, when nothing listens yet. The build time is an estimate, not a measurement.
+# start-period covers the first engine build, when nothing listens yet (about 5 minutes on the test machine).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15m --retries=3 \
   CMD ["python3", "/opt/fastpipe-deploy/healthcheck.py"]
 # tini is process 1: it passes SIGTERM on, so "docker stop" ends the bridge at once.
