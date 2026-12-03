@@ -206,6 +206,20 @@ class Presence:
         with self._lock:
             self._clear()
 
+    def finish_open(self):
+        """Finish every second that is still open, now, under the camera ids and names as they are set. For a change
+        of the camera list: afterwards a slot may mean another camera, and no line of the old one may be counted for
+        it. The finished records stay. Lines that still arrive for the seconds finished here are dropped as late."""
+        with self._lock:
+            now = self._clock()
+            self._roll(now)
+            closed = max(self._closed, math.floor(now) + 1)
+            for sec in sorted(self._open):
+                self._hist.append((sec, _stamp(sec), self._finish(self._open[sec])))
+            self._open = {}
+            self._closed = closed
+            self._due = closed + 1.0 + self.grace_s
+
     # ----------------------------------------------------------------------------------------------------- output
     def records(self, since=None, cam_id=None, zone_id=None):
         """The finished records, oldest first.

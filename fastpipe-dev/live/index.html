@@ -59,6 +59,15 @@
   #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; }
   #toast.show { opacity: .95; }
   video.src { position: absolute; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+  #list { margin: 16px 20px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  #camlist { list-style: none; margin: 0 0 10px; padding: 0; }
+  #camlist li { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  #camlist .cid { font-weight: 600; min-width: 9em; overflow-wrap: anywhere; }
+  #camlist .cstate { color: var(--muted); font-size: 12px; flex: 1; min-width: 0; }
+  #nocams { margin-bottom: 10px; }
+  #camid { width: 14em; }
+  #camurl { flex: 1; min-width: 220px; }
+  #list .hint { margin-top: 8px; max-width: 90ch; }
 </style>
 </head>
 <body>
@@ -77,6 +86,17 @@
   <span class="grow"></span>
   <span id="note"></span>
 </header>
+<section id="list" hidden>
+  <h2>Cameras the service reads</h2>
+  <ul id="camlist"></ul>
+  <div id="nocams" class="none">No cameras yet. Add the first one below.</div>
+  <form id="addcam" class="row">
+    <input id="camid" type="text" maxlength="64" placeholder="Name, for example gate" aria-label="Camera name" autocomplete="off">
+    <input id="camurl" type="text" maxlength="487" placeholder="rtsp://user:password@192.168.1.20:554/stream1" aria-label="Camera address" autocomplete="off" spellcheck="false">
+    <button class="primary" type="submit">Add camera</button>
+  </form>
+  <div class="hint">The list is saved in one file on the GPU machine and read again when the service starts. Adding or removing a camera starts the pipeline again: results pause for about 10 seconds and names given to faces are lost. An address is not shown again once it is added.</div>
+</section>
 <main id="cams"></main>
 <div id="toast" role="status"></div>
 
@@ -127,6 +147,9 @@ const $ = (s, r = document) => r.querySelector(s);
 
 let ws = null, state = 'idle';        // idle | starting | running
 let standing = false;                  // the service runs a fixed camera list by itself: this page only watches
+let editable = false;                  // that list can be changed from this page (the service runs with FP_CAMERAS_EDIT)
+let listed = [];                       // the cameras of that list as the service last described them: {cam, id, state, ...}
+let asking = -1;                       // slot of the camera whose Remove button was pressed and waits for a yes
 let nextLabel = 0;
 const names = new Map();               // gallery label -> name (lasts until the pipeline is stopped)
 const panels = [];
@@ -823,7 +846,8 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { if (state === 'idle') setStatus('Connected', 'ok'); };
   ws.onclose = () => {
-    standing = false;
+    standing = false; editable = false; listed = [];
+    renderList();
     if (state !== 'idle') localStop();
     setStatus('Not connected to the laptop', 'bad');
     setTimeout(connect, 1500);
@@ -855,7 +879,16 @@ function connect() {
     else if (m.event === 'zones_set') { const p = panels.find((q) => q.pipe === m.cam); if (p && !p.drawing) p.setZones(m.zones || []); }
     else if (m.event === 'name') names.set(+m.label, m.name);
     else if (m.event === 'video' && m.state === 'rejected') { /* a camera without video: its boxes are shown */ }
-    else if (m.event === 'camera') { const p = panels.find((q) => q.pipe === m.cam); if (p) p.onCamera(m); }
+    else if (m.event === 'camera') {
+      const p = panels.find((q) => q.pipe === m.cam);
+      if (p) p.onCamera(m);
+      const c = listed.find((x) => x.cam === m.cam);
+      if (c) { c.state = m.state; c.w = m.w; c.h = m.h; c.fps = m.fps; c.detail = m.detail; renderList(); }
+    }
+    else if (m.event === 'cameras_saved') {
+      $('#camid').value = ''; $('#camurl').value = '';
+      toast(m.cams ? `Saved. The list holds ${m.cams} camera${m.cams > 1 ? 's' : ''}; the pipeline is starting with it.` : 'Saved. The list is empty.', 6000);
+    }
     else if (m.event === 'enrolled') toast('Saved ' + (names.get(m.label) || 'face') + '. The name appears within a second.');
     else if (m.event === 'enroll_failed') toast('Could not save that face: the person left the view. Try again.');
     else if (m.event === 'log') $('#note').textContent = m.line.replace(/^\[[^\]]*\]\s*/, '').slice(0, 90);
@@ -865,9 +898,12 @@ let active = [];
 // The service reads a fixed list of cameras by itself (FP_CAMERAS): show them, with the zones and names it holds.
 function onSession(m) {
   if (!m.standing) return;
-  standing = true;
+  standing = true; editable = !!m.editable;
+  listed = (m.cameras || []).map((c) => ({ ...c }));
+  asking = -1;
+  renderList();
   while (panels.length < m.cams) panels.push(new Panel(panels.length));
-  panels.forEach((p, k) => { p.el.hidden = k >= m.cams; });
+  panels.forEach((p, k) => { p.el.hidden = k >= m.cams; if (k >= m.cams && p.sending) p.endSending(); });
   names.clear();
   for (const [l, n] of Object.entries(m.names || {})) names.set(+l, n);
   state = 'running';
@@ -875,7 +911,48 @@ function onSession(m) {
   active = panels.slice(0, m.cams);
   const cams = m.cameras || [], zones = m.zones || {};
   active.forEach((p, k) => p.watch(k, cams.find((x) => x.cam === k) || {}, zones[k] || zones[String(k)]));
-  setStatus(`Watching ${m.cams} camera${m.cams > 1 ? 's' : ''} the service reads by itself` + (m.ready ? '' : ' (the pipeline is starting)'), m.ready ? 'ok' : 'warn');
+  if (!m.cams) setStatus('The service has no cameras yet', 'warn');
+  else setStatus(`Watching ${m.cams} camera${m.cams > 1 ? 's' : ''} the service reads by itself` + (m.ready ? '' : ' (the pipeline is starting)'), m.ready ? 'ok' : 'warn');
+}
+// The service's camera list, with a form to add a camera and a button to remove one. Shown only when the service
+// lets pages change the list. The service saves the list and starts the pipeline again; this page then gets a new
+// session event and attaches to the cameras as they are now.
+function renderList() {
+  $('#list').hidden = !(standing && editable);
+  const ul = $('#camlist');
+  ul.innerHTML = '';
+  $('#nocams').hidden = listed.length > 0;
+  for (const c of listed) {
+    const li = document.createElement('li');
+    const id = document.createElement('span');
+    id.className = 'cid'; id.textContent = c.id;
+    const st = document.createElement('span');
+    st.className = 'cstate';
+    st.textContent = c.state === 'online' ? `online, ${c.w}×${c.h}, ${c.fps} fps` : (c.state || 'connecting') + (c.detail ? ': ' + c.detail : '');
+    li.append(id, st);
+    const btn = (text, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = text; b.onclick = fn; li.appendChild(b); };
+    if (asking === c.cam) {            // asked once more in the row itself: removing a camera stops everybody's results for a moment
+      const q = document.createElement('span');
+      q.className = 'hint'; q.textContent = 'Remove it? The pipeline starts again.';
+      li.appendChild(q);
+      btn('Yes, remove', '', () => {
+        asking = -1;
+        if (!ws || ws.readyState !== 1) { toast('Not connected to the service'); renderList(); return; }
+        // the id goes along: if another page changed the list meanwhile, the service removes nothing
+        ws.send(JSON.stringify({ op: 'camera_remove', cam: c.cam, id: c.id }));
+        renderList();
+      });
+      btn('Keep', '', () => { asking = -1; renderList(); });
+    } else btn('Remove', 'link', () => { asking = c.cam; renderList(); });
+    ul.appendChild(li);
+  }
+}
+function addCamera(e) {
+  e.preventDefault();
+  const id = $('#camid').value.trim(), url = $('#camurl').value.trim();
+  if (!/^rtsps?:\/\/\S+$/.test(url)) { toast('A camera address looks like rtsp://user:password@192.168.1.20:554/stream1'); return; }
+  if (!ws || ws.readyState !== 1) { toast('Not connected to the service'); return; }
+  ws.send(JSON.stringify(id ? { op: 'camera_add', url, id } : { op: 'camera_add', url }));
 }
 async function start() {
   if (standing) return;
@@ -946,6 +1023,7 @@ async function allowCameras() {
 for (let i = 0; i < NCAM; i++) panels.push(new Panel(i));
 $('#start').onclick = start;
 $('#perm').onclick = allowCameras;
+$('#addcam').addEventListener('submit', addCamera);
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
   for (const p of panels) {

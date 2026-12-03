@@ -529,6 +529,35 @@ class TestBadInput(Case):
                                                     "Users": ["user_2"], "Unknown": 1}])
 
 
+class TestFinishOpen(Case):
+    """finish_open: the camera list changed, so a slot means another camera from here on."""
+
+    def test_open_seconds_keep_the_camera_they_were_fed_for(self):
+        self.p.set_camera(0, "gate")
+        self.p.set_camera(1, "lobby")
+        self.second(T0, 0, [[face(1)]] * 3)
+        self.finish(T0)
+        self.second(T0 + 3, 1, [[face(5)]] * 3)                 # still open: its grace has not run out
+        self.assertEqual(self.p.records(since=T0 + 3), [])
+        self.p.finish_open()
+        self.p.set_camera(0, "lobby")                           # the list lost its first camera
+        self.p.set_camera(1, None)
+        self.assertEqual(self.one(T0, "gate")["Unknown"], 1)    # what was finished before stays
+        self.assertEqual(self.one(T0 + 3, "lobby")["Unknown"], 1)
+        self.assertFalse(self.p.feed(line(1, [face(5)]), t_recv=T0 + 3.9))      # a late line of the old camera
+        self.second(T0 + 4, 0, [[face(9)]] * 3)                 # the new slot 0 counts from the next second on
+        self.finish(T0 + 4)
+        self.assertEqual(self.one(T0 + 4, "lobby")["Unknown"], 1)
+        self.assertEqual([r["CamID"] for r in self.p.records(since=T0)], ["gate", "lobby", "lobby"])
+
+    def test_nothing_open(self):
+        self.p.finish_open()
+        self.assertEqual(self.p.records(since=0), [])
+        self.second(T0 + 1, 0, [[face(1)]] * 3)
+        self.finish(T0 + 1)
+        self.assertEqual(self.one(T0 + 1)["Unknown"], 1)
+
+
 class TestThreads(unittest.TestCase):
     def test_feed_while_others_read_and_set(self):
         clock = Clock(T0)
