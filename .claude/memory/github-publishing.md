@@ -13,12 +13,11 @@ code lives at the PUBLIC repo `patelchaitany/process_image` (default branch `mai
 **Why:** the repo is public, and the local tree holds private machine details.
 
 **How to apply:**
-- Publish by cloning the repo to a temporary folder, copying `fastpipe/`, `fastpipe-dev/`, `fastpipe-deploy/` and `.claude/` in (rsync), committing on a branch and
+- Publish by cloning the repo to a temporary folder, copying `fastpipe/`, `fastpipe-dev/`, `docs/`, the root `README.md` and `.gitignore`, and `.claude/` in (rsync), committing on a branch and
   opening a pull request. Do not push to `main` directly unless the user says so.
 - Never publish: `fastpipe-dev/live/local.env` (laptop address and ssh user), `fastpipe-dev/live/laptop_known_hosts`,
   `fastpipe-dev/live/screenshot.jpg` (faces), the proposal PDF, or the rest of `benchmark-results/` (the big REPORT.md
   mentions the client-side laptop). `fastpipe-dev/.gitignore` already covers the first two.
-- The repo root `.gitignore` ignores any path named `models`; `fastpipe-dev/.gitignore` re-includes
-  `benchmarks/models/`.
+- The repo root `.gitignore` ignores model files, pictures and clips by extension (since 2026-12-03).
 - Model weight files are not committed (EdgeFace and InsightFace weights are non-commercial, YOLOv8n-face is AGPL).
 - `benchmark-results/models` is now a symlink to `fastpipe-dev/benchmarks/models`.

@@ -7,18 +7,21 @@ it was built from are in `.claude/memory/`.
 
 | Path | Content |
 |---|---|
-| `src/`, `client/`, `docs/`, `proto/` (repository root) | The original Triton-based pipeline. The fastpipe work does not touch it |
-| `fastpipe/` | The GPU-resident pipeline (C++17, CUDA, TensorRT). Main code only |
-| `fastpipe-dev/` | Everything around it: the service bridge and camera page (`live/`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
-| `fastpipe-deploy/` | Running it as a service: Docker files, health check, notes on supervision |
+| `fastpipe/` | The GPU-resident pipeline (C++17, CUDA, TensorRT). Main code only: `src/`, `CMakeLists.txt`, `setup/` |
+| `fastpipe-dev/` | Everything else: the service bridge and camera page (`live/`), the Docker files and health check (`deploy/`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
+| `docs/` | Every document. The root `README.md` lists them |
+
+The original Triton-based pipeline (`src/`, `client/`, `proto/`, its documents, sample photos and clips) was removed
+from `main` on 3 December 2026 at the owner's request. It is in the git history up to commit `6738c76`.
 
 ## Rules the owner set
 
-1. **`fastpipe/` holds only the pipeline**: `src/`, `CMakeLists.txt`, `setup/` and its two docs. No benchmarks,
-   evaluators, test scripts or camera page there.
-2. **Folders, not loose files.** Put each new file in a folder named for its purpose and keep the indexes current:
-   `fastpipe/README.md`, `fastpipe-dev/README.md`, `fastpipe-dev/tools/README.md`, `fastpipe-deploy/README.md`, and
-   the file table at the end of `fastpipe-dev/benchmarks/models/RESULTS.md`.
+1. **Three folders, no more.** `fastpipe/` holds only the pipeline (`src/`, `CMakeLists.txt`, `setup/`): no
+   benchmarks, evaluators, test scripts, camera page or documents there. `docs/` holds every document.
+   `fastpipe-dev/` holds everything else. Do not add a folder or a loose file at the repository root.
+2. **Folders, not loose files.** Inside `fastpipe-dev/`, put each new file in a folder named for its purpose. Keep
+   the indexes current: the document table in the root `README.md`, the file tables in `docs/service.md`,
+   `docs/docker.md` and `docs/model-results.md`, and `docs/tools.md`.
 3. **This repository is public.** Never commit machine addresses, ssh users or host keys
    (`fastpipe-dev/live/local.env`, `fastpipe-dev/live/laptop_known_hosts`), pictures or clips that show faces, model
    weight files, or `.env` files.
@@ -32,7 +35,7 @@ it was built from are in `.claude/memory/`.
   models (`fastpipe/setup/build_engines.sh` writes them, `load_thresholds` in `fastpipe/src/main.cpp` reads them).
 - **What EdgeFace-S buys and costs:** 40 dense 720p cameras at 35% GPU against 94% with ArcFace R50, and it still
   passes at 64. At the same false-match rate it re-matches the same face less often (28% against 42% one second
-  apart on the test clips). Numbers and method: `fastpipe-dev/benchmarks/models/RESULTS.md`.
+  apart on the test clips). Numbers and method: `docs/model-results.md`.
 - **Matching in the pipeline is far below test-set accuracy for every model.** Faces are cut out by their box with no
   landmark alignment, most faces in the test clips are under 32 px wide, and a failed re-check clears the name.
 - **Detector:** YOLOv8n-face at 640x384. It misses faces wider than about 400 px of a 720p frame; `--det-zoom` works
@@ -43,7 +46,7 @@ it was built from are in `.claude/memory/`.
   (`FP_MAX_CAMS`, at most 64), no login. A camera is an IP camera read over RTSP by the pipeline itself (H.264 or
   H.265, its own size, reconnects by itself) or video pushed by a browser. `GET /presence` gives one record per
   camera, zone and second (`fastpipe-dev/live/presence.py`). Endpoints, data formats and the `/healthz` and
-  `/readyz` probes are in `fastpipe-dev/live/API.md`.
+  `/readyz` probes are in `docs/api.md`.
 - **Two ways to run a session.** A client starts it and it ends when that client's WebSocket closes. Or
   `FP_CAMERAS` names a JSON camera list: the service then runs those cameras with nobody connected, restarts the
   pipeline when it dies, and clients only watch, set zones and name faces.
@@ -61,11 +64,11 @@ it was built from are in `.claude/memory/`.
   real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. A camera list of
   16 ran 15 minutes in the container with flat memory. The page's video playback was tried only against the
   stand-in pipeline on a Mac, never against the GPU. The table and the not-tested list are in
-  `fastpipe-dev/live/README.md`.
-- **Docker:** `fastpipe-deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
+  `docs/service.md`.
+- **Docker:** `fastpipe-dev/deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
   662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.
-  Docker restarts a crashed container but not an unhealthy one; `fastpipe-deploy/SUPERVISION.md` compares the ways
-  to fix that. `fastpipe-deploy/README.md` says what has and has not been tested.
+  Docker restarts a crashed container but not an unhealthy one; `docs/supervision.md` compares the ways
+  to fix that. `docs/docker.md` says what has and has not been tested.
 - **Test machine:** a Windows 11 laptop with an RTX 3060 Laptop GPU (6 GB), running WSL2 Ubuntu 24.04 with CUDA 12.6
   and TensorRT 10.16. Scripts in `fastpipe/setup` and `fastpipe-dev/tools` carry its paths (`E:\bench`,
   `/root/fastpipe`).

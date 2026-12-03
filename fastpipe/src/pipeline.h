@@ -1,5 +1,5 @@
 #pragma once
-// Stage graph: decode -> [K1, TRT det, K2] -> CPU tracker -> [K3, TRT rec, K4] -> finish (ARCHITECTURE.md 2, 6)
+// Stage graph: decode -> [K1, TRT det, K2] -> CPU tracker -> [K3, TRT rec, K4] -> finish (docs/architecture.md 2, 6)
 #include <array>
 #include <atomic>
 #include <condition_variable>

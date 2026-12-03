@@ -126,7 +126,7 @@ def main(argv):
             line = ws.recv()
             if line is None:
                 return
-            if isinstance(line, bytes):                    # about a second of one camera's video (API.md has the layout)
+            if isinstance(line, bytes):                    # about a second of one camera's video (docs/api.md has the layout)
                 if len(line) < 24 or line[:4] != b"FPV1":
                     other.append((round(time.time() - t0[0], 1), {"binary message that is not video": len(line)}))
                     continue

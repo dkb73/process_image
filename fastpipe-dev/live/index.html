@@ -499,7 +499,7 @@ class Panel {
     this.vdec = dec; this.vcodec = codec;
   }
   // one message: "FPV1", camera, codec, frame count, width, height, frames per second x 1000, arrival time; then per
-  // frame its number, byte count and key flag; then the frames (the layout is in API.md)
+  // frame its number, byte count and key flag; then the frames (the layout is in docs/api.md)
   onVideo(buf) {
     if (this.vfail || !this.net) return;
     const dv = new DataView(buf);

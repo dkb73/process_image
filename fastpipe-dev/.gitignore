@@ -1,7 +1,5 @@
 __pycache__/
 *.pyc
-# the repository root ignores "models" (a link to local model files); this folder is the model comparison, not model files
-!benchmarks/models/
 # your own machine: address, ssh user and host key of the GPU machine
 live/local.env
 live/laptop_known_hosts
