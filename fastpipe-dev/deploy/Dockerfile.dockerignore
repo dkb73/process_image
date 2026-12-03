@@ -1,0 +1,15 @@
+# What "docker build -f fastpipe-dev/deploy/Dockerfile ." sends to the builder. The build context is the project root.
+# BuildKit reads <Dockerfile name>.dockerignore beside the Dockerfile before a .dockerignore in the context root, so
+# this file can live in this folder.
+#
+# Send nothing but the files the Dockerfile copies. This keeps out the documents and results in the project root,
+# local settings (fastpipe-dev/live/local.env and the ssh host key beside it) and any model files.
+*
+!fastpipe/CMakeLists.txt
+!fastpipe/src
+!fastpipe/setup/build_engines.sh
+!fastpipe-dev/live/bridge.py
+!fastpipe-dev/live/presence.py
+!fastpipe-dev/live/index.html
+!fastpipe-dev/deploy/entrypoint.sh
+!fastpipe-dev/deploy/healthcheck.py

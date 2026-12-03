@@ -1,16 +1,18 @@
+# build output
 build/
-*.o
-*.so
-*.a
-*.d
-.cache/
-compile_commands.json
-metrics/*.csv
-faces.db
 __pycache__/
 *.pyc
-.env
 .venv/
 
-# Symlink to local model repository
-models
+# never in this repository: your own settings, model files, pictures and clips (they can show faces)
+.env
+*.onnx
+*.plan
+*.engine
+*.pt
+*.pth
+*.mp4
+*.h264
+*.h265
+*.jpg
+*.png

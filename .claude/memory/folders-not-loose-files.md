@@ -1,6 +1,6 @@
 ---
 name: folders-not-loose-files
-description: "User wants files grouped into purpose folders with an index, not many loose files in one folder"
+description: "Repo has three folders only: docs/, fastpipe/ (main code), fastpipe-dev/ (everything else, grouped by purpose)"
 metadata:
   type: feedback
 ---
@@ -15,21 +15,23 @@ be referred to later.
 and keep the index current. On the same day the user added a second rule: one main folder whose whole job is to hold
 the pipeline, "no eval or nothing, just main code".
 
-Present layout (local, laptop `E:\bench`, and the GitHub pull request):
-- `fastpipe/` = main code only: `src/`, `CMakeLists.txt`, `setup/` (install, build, ONNX prep, engines), `README.md`,
-  `ARCHITECTURE.md`. Never add benchmarks, evaluators, test scripts or the camera page here. On 2026-11-26 the user
-  told me to move the camera page out of this folder as well.
-- `fastpipe-dev/` = everything else: `live/` (camera page + bridge, helpers in `live/test/`),
-  `benchmarks/models/{RESULTS.md,CANDIDATES.md,results/,eval/,eval/run/}` and
-  `tools/{bench,check,clips,int8,exp}`; `fastpipe-dev/tools/README.md` lists every script.
-
-- `fastpipe-deploy/` (added 2026-12-02) = running it as a service: `Dockerfile`, `docker-compose.yml`, `entrypoint.sh`,
-  `healthcheck.py`, `host_tensorrt.sh`, `SUPERVISION.md` (alternatives to Kubernetes), `README.md` index (it says what
-  has been tested). On 2026-12-03 the user chose to mount the host's TensorRT instead of putting it in the image
-  (`TENSORRT=host`, the default; image 662 MB).
-  The service's API doc is `fastpipe-dev/live/API.md`.
+Present layout (local, the GitHub repo; set on 2026-12-03, see below):
+- `fastpipe/` = main code only: `src/`, `CMakeLists.txt`, `setup/` (install, build, ONNX prep, engines). Never add
+  benchmarks, evaluators, test scripts, the camera page or documents here.
+- `fastpipe-dev/` = everything else: `live/` (camera page + bridge, helpers in `live/test/`), `deploy/` (Docker
+  files, health check; this was the top-level folder `fastpipe-deploy/` until 2026-12-03),
+  `benchmarks/models/{results/,eval/,eval/run/}` and `tools/{bench,check,clips,int8,exp}`.
+- `docs/` = every document: `pipeline.md`, `architecture.md`, `service.md`, `api.md`, `docker.md`, `supervision.md`,
+  `model-results.md`, `model-candidates.md`, `tools.md`. The root `README.md` lists them and is the only document
+  outside `docs/`.
 - `.claude/` (added 2026-12-02, at the user's request) = project knowledge for Claude, published with the repo:
   `CLAUDE.md` plus a cleaned copy of these notes in `.claude/memory/` (no home path, no session ids).
+
+On 2026-12-03 the user said the repo looked messy and asked for "only three folder": one for docs, one for main, one
+for everything else, and to remove documentation that does not belong. Asked what to do with the original Triton
+pipeline at the repo root, the user chose to remove it from `main` (with its sample face photos and clips, its build
+diary and its root notes); it stays in git history up to commit `6738c76`. On the laptop the Docker files are now also at
+`E:\bench\fastpipe-dev\deploy`; the old copy at `E:\bench\fastpipe-deploy` was left in place.
 
 See [[github-publishing]]. My interpretation: this applies to anything I create here, not only to what is pushed to
 GitHub; keeping `setup/` inside the main folder was my call (the pipeline cannot be built without it).

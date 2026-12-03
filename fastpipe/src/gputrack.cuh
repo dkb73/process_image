@@ -1,5 +1,5 @@
 #pragma once
-// GPU-resident tracking and recognition scheduling (ARCHITECTURE.md section 10).
+// GPU-resident tracking and recognition scheduling (docs/architecture.md section 10).
 // After detection, nothing about a frame goes back to the CPU: Kalman tracking, gap filling, the decision which faces
 // to recognise, the face crops and the identity write-back all run on the GPU. The CPU only learns how many crops a
 // batch queued (4 bytes, host-mapped) to size the recogniser call.

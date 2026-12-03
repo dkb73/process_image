@@ -1,4 +1,4 @@
-// Fused pre/post-processing kernels. Design notes: ARCHITECTURE.md section 4.
+// Fused pre/post-processing kernels. Design notes: docs/architecture.md section 4.
 #include <cfloat>
 
 #include "gputrack.cuh"

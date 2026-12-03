@@ -1,5 +1,5 @@
 #pragma once
-// TensorRT engine with batch buckets and CUDA graphs (ARCHITECTURE.md section 5).
+// TensorRT engine with batch buckets and CUDA graphs (docs/architecture.md section 5).
 #include <NvInfer.h>
 #include <cuda_runtime.h>
 
