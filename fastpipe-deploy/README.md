@@ -125,6 +125,7 @@ same names with `-e`, the two folders with `-v` and the published address with `
 | `FP_SELFCHECK` | `0` | `1`: load both engines once at start-up before reporting ready. Adds about 7 seconds |
 | `FP_MAX_CAMS` | `16` | Most cameras one session may ask for, at most 64 |
 | `FP_CAMERAS_FILE` | unset | Compose only: a JSON camera list on the host. The service then runs those cameras by itself, with or without a client. Also remove the `#` in front of its volume line in `docker-compose.yml`. With `docker run`: `-v /path/cameras.json:/config/cameras.json:ro -e FP_CAMERAS=/config/cameras.json` |
+| `FP_CAMERAS_EDIT` | `0` | `1`, with a camera list: clients may add and remove cameras from the page and the service writes the file. Mount a folder instead of the file, see IP cameras below. Not run in the container |
 
 The bridge reads more variables (timings of the readiness rules, folders). They are listed in
 [`../fastpipe-dev/live/README.md`](../fastpipe-dev/live/README.md) and can be added under `environment:`.
@@ -211,6 +212,18 @@ run them by itself, give it a file (`FP_CAMERAS_FILE` under Settings):
 While a client takes a camera's video, the pieces pass through `/tmp/fplive` in the container's own writable
 layer, at the camera's bit rate, and are deleted as they are sent.
 
+**Changing the list from the page** (`FP_CAMERAS_EDIT=1`). The service then writes the file, so mount the folder
+that holds it, writable by uid 10001, in place of the single read-only file:
+
+```bash
+-v /path/config:/config -e FP_CAMERAS=/config/cameras.json -e FP_CAMERAS_EDIT=1
+```
+
+The file need not exist: the service starts with no cameras and creates it at the first change. In Compose, set
+`FP_CAMERAS_EDIT=1` and use the folder line in `docker-compose.yml`. **This was not run in the container**; it
+was run on the same machine outside it. There is no login: publish the port only where everybody may change
+the cameras.
+
 The file holds the cameras' passwords. Keep it out of git and readable only by you and by uid 10001, the user the
 service runs as. The format and what clients may then do are in
 [`../fastpipe-dev/live/API.md`](../fastpipe-dev/live/API.md#cameras-the-service-runs-by-itself-fp_cameras).
@@ -282,7 +295,7 @@ client rounds it to the other side; this was not verified.
 - `healthcheck.py`: exit code 0 on 200, exit code 1 with the reasons on 503.
 - `docker compose config` (Compose 5.0.1) accepts the current `docker-compose.yml`, with and without
   `FP_CAMERAS_FILE`.
-- The bridge with and without a camera list: `fastpipe-dev/live/test/test_bridge.py`, 44 tests.
+- The bridge with and without a camera list: `fastpipe-dev/live/test/test_bridge.py`, 52 tests.
 
 **Not run, so not known to work:**
 
@@ -296,6 +309,7 @@ client rounds it to the other side; this was not verified.
   and for a camera list that cannot be read.
 - **The GPU disappearing, a reboot of the machine, and a missing TensorRT mount** on the real image.
 - **A reverse proxy**, and listening on a network address other than the host's loopback.
+- **Changing the camera list from the page** (`FP_CAMERAS_EDIT`) in the container, and its folder mount.
 - **A real IP camera.** The cameras were recorded clips served over RTSP by `fastpipe-dev/live/test/rtsp_server.py`
   on the same machine. 64 cameras were measured outside the container only
   ([results](../fastpipe-dev/live/README.md#ip-cameras-what-was-measured)).
@@ -312,5 +326,10 @@ client rounds it to the other side; this was not verified.
   [known WSL issue](https://github.com/microsoft/WSL/issues/13258) with the same remedy (let the paging file grow).
 - **What got the build through without changing Windows:** drop the Linux file cache every 3 seconds during the
   build and the first start (`sync; echo 1 > /proc/sys/vm/drop_caches`), and compile with `JOBS=2`.
+- **The container lost the GPU once and stayed up, unhealthy, for hours.** After a restart of WSL the container
+  started and passed its checks; some time later `nvidia-smi` inside it failed with "GPU access blocked by the
+  operating system", while it still worked in WSL itself. `/readyz` failed its `gpu` check 262 times in a row and
+  Docker did not restart the container, as `SUPERVISION.md` describes. `docker restart fastpipe` brought it back
+  (`healthy` after 18 seconds). The cause was not found.
 - **WSL stops when nothing is attached to it.** The container only keeps running while a `wsl.exe` session is open
   or WSL is told to stay up. `SUPERVISION.md` has the settings.

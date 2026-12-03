@@ -13,9 +13,11 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
              {"op":"zones","cam":i,"zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}
              {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
              {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of an IP camera
+             {"op":"camera_add","url":"rtsp://...","id":"gate"} | {"op":"camera_remove","cam":i}
+                                                          change the camera list (only with FP_CAMERAS_EDIT, below)
       binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B), for cameras with no address
       back   fastpipe's result and event lines, unchanged (never its "video" lines), plus
-             {"event":"log"|"stopped"|"error"|"video"|"session"|"zones_set"|"name",...}
+             {"event":"log"|"stopped"|"error"|"video"|"session"|"zones_set"|"name"|"cameras_saved",...}
              binary: about a second of a subscribed camera's video, the file fastpipe wrote ("FPV1" ...), unchanged
              A message that cannot be carried out is answered with {"event":"error","message":...}; the
              connection stays.
@@ -34,11 +36,16 @@ Who gets a session's output:
   fastpipe is started again whenever it exits (run_standing has the timing). Every WebSocket is a viewer: it gets one
   "session" event that describes the session, then every result and event. A viewer may send zones, enroll and video;
   start, stop and camera are refused. Viewers come and go without touching the session.
+  With FP_CAMERAS_EDIT=1 as well, the file is the bridge's to write: a viewer may add a camera (camera_add) and remove
+  one (camera_remove), and the zones a viewer sets are saved too. After each change of the list the bridge writes the
+  file and starts fastpipe again from it (the rules are above edit_cameras). The file may then be missing or hold an
+  empty list: the bridge waits for the first camera. Addresses are taken and never given back.
 
 Environment: FP_PORT, FP_HOST (address to listen on, default loopback), FP_BIN, FP_ENGINES, FP_REC, FP_CLIPS, FP_PIPES,
 FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64), FP_START_GRACE_S, FP_STALL_S,
 FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S,
-FP_CAMERAS (the camera list of the standing session), FP_RESTART_OK_S (see run_standing, default 60),
+FP_CAMERAS (the camera list of the standing session), FP_CAMERAS_EDIT (set: clients may change that list and the
+bridge writes the file), FP_RESTART_OK_S (see run_standing, default 60),
 FP_WATCH_STDIN (set: stop when the bridge's own input closes; wsl_run.sh sets it).
 The bridge has no login: whoever can reach the port can run the pipeline and read the probes.
 A camera address can carry a password: it goes to fastpipe and nowhere else, not to the log and not to a client.
@@ -84,6 +91,8 @@ SELFCHECK = os.environ.get("FP_SELFCHECK", "0") not in ("", "0")    # load the e
 SELFCHECK_TIMEOUT_S = float(os.environ.get("FP_SELFCHECK_TIMEOUT_S", "120"))
 CAMERAS_FILE = os.environ.get("FP_CAMERAS", "")                     # the camera list of the standing session
 STANDING = bool(CAMERAS_FILE)                                       # the bridge runs the session; clients only view it
+# clients may add and remove cameras, and the bridge writes the camera list
+CAMERAS_EDIT = STANDING and os.environ.get("FP_CAMERAS_EDIT", "0") not in ("", "0")
 RESTART_S = (2, 4, 8, 16, 30)                                       # standing session: waits before fastpipe is started
 RESTART_OK_S = float(os.environ.get("FP_RESTART_OK_S", "60"))       # again; the rules are above run_standing()
 LABELS = 300                                                        # enroll stores a face under label 0 to LABELS - 1
@@ -152,7 +161,7 @@ class Session:
     started it, or to nobody: that is the standing session (FP_CAMERAS), which every client watches and which gets a
     new Session each time fastpipe is started again."""
 
-    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None):
+    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None, fresh=True):
         self.cams = cams
         self.owner = owner          # the Client that started it and gets its output; None: every client gets it
         self.zoom = zoom
@@ -176,11 +185,13 @@ class Session:
         self.restarts = prev.restarts + 1 if prev else 0
         self.t_next = None          # standing session: fastpipe is down until then (monotonic), because of `why`
         self.why = ""
-        if prev is None:
+        if prev is None and fresh:
             presence.reset()        # a new session: its seconds start empty
             for i, cid in enumerate(self.ids):
                 presence.set_camera(i, cid)
         self.alive = False          # fastpipe runs and was not told to stop
+        self.gone = False           # another session took this one's place (the camera list was changed): whatever
+                                    # this fastpipe still prints is about cameras the slots no longer mean
         self.quit = False           # stop() was called
         self.ready = False
         self.proc = None
@@ -249,6 +260,8 @@ class Session:
 
     def _line(self, line):
         """One line of fastpipe's output."""
+        if self.gone:
+            return
         if line.startswith('{"cam"'):       # a result line: the pipeline is answering
             now = time.monotonic()
             if self.t_first is None:
@@ -300,7 +313,8 @@ class Session:
             line = no_address(raw.decode("utf-8", "replace").rstrip())
             if line:
                 log("[fastpipe]", line)
-                self.send(json.dumps({"event": "log", "line": line[:300]}))
+                if not self.gone:
+                    self.send(json.dumps({"event": "log", "line": line[:300]}))
 
     def _camera_event(self, line):
         """fastpipe says a network camera is connecting, online or offline. Returns a line for the log."""
@@ -523,26 +537,16 @@ def session_event(s):
     fastpipe has stopped. No camera addresses. The caller holds hub."""
     idle = {"state": "connecting" if s.alive else "offline", "w": 0, "h": 0, "fps": 0, "codec": "",
             "detail": "" if s.alive else "the pipeline is not running"}
-    return json.dumps({"event": "session", "standing": True, "ready": s.alive and s.ready, "cams": s.cams,
+    return json.dumps({"event": "session", "standing": True, "editable": CAMERAS_EDIT,
+                       "ready": s.alive and s.ready, "cams": s.cams,
                        "cameras": [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or idle)) for i in range(s.cams)],
                        "zones": {str(cam): z for cam, z in sorted(s.zones.items()) if z},
                        "names": {str(label): name for label, name in sorted(s.names.items())}})
 
 
-def load_cameras(path):
-    """The camera list of FP_CAMERAS, checked: [{"url": ..., "id": ... or None, "zones": [...]}, ...]. A list that
-    cannot be used ends the bridge with a message that says which entry and why, and never shows an address."""
-    try:
-        with open(path, "rb") as f:
-            cams = json.loads(f.read().decode("utf-8"))
-    except OSError as e:
-        raise SystemExit(f"FP_CAMERAS: cannot read {path}: {e.strerror}")
-    except json.JSONDecodeError as e:
-        raise SystemExit(f"FP_CAMERAS: {path} is not JSON (line {e.lineno}, column {e.colno}: {e.msg})")
-    except (ValueError, RecursionError):
-        raise SystemExit(f"FP_CAMERAS: {path} is not JSON in UTF-8")
-    if not isinstance(cams, list) or not 1 <= len(cams) <= MAX_CAMS:
-        raise SystemExit(f"FP_CAMERAS: {path} must hold a list of 1 to {MAX_CAMS} cameras (FP_MAX_CAMS sets the limit)")
+def check_cameras(cams):
+    """The entries of a camera list, checked: [{"url": ..., "id": ... or None, "zones": [...]}, ...]. ValueError
+    names the entry and says why, and never shows an address."""
     out, ids = [], set()
     for i, c in enumerate(cams):
         try:
@@ -554,10 +558,169 @@ def load_cameras(path):
                 raise ValueError(f"the id {src['id'] or str(i)!r} is used by another camera (a camera with no id "
                                  "has its place in the list as id)")
         except ValueError as e:
-            raise SystemExit(f"FP_CAMERAS: camera {i}: {e}")
+            raise ValueError(f"camera {i}: {e}") from None
         ids.add(src["id"] or str(i))
         out.append(src)
     return out
+
+
+def load_cameras(path):
+    """The camera list of FP_CAMERAS, checked (check_cameras). A list that cannot be used ends the bridge with a
+    message that says which entry and why, and never shows an address. With FP_CAMERAS_EDIT the list may be empty
+    and the file may be missing: cameras are then added by a client, and the bridge writes the file."""
+    least = 0 if CAMERAS_EDIT else 1
+    try:
+        with open(path, "rb") as f:
+            cams = json.loads(f.read().decode("utf-8"))
+    except FileNotFoundError as e:
+        if CAMERAS_EDIT:
+            return []
+        raise SystemExit(f"FP_CAMERAS: cannot read {path}: {e.strerror}")
+    except OSError as e:
+        raise SystemExit(f"FP_CAMERAS: cannot read {path}: {e.strerror}")
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"FP_CAMERAS: {path} is not JSON (line {e.lineno}, column {e.colno}: {e.msg})")
+    except (ValueError, RecursionError):
+        raise SystemExit(f"FP_CAMERAS: {path} is not JSON in UTF-8")
+    if not isinstance(cams, list) or not least <= len(cams) <= MAX_CAMS:
+        raise SystemExit(f"FP_CAMERAS: {path} must hold a list of {least} to {MAX_CAMS} cameras "
+                         "(FP_MAX_CAMS sets the limit)")
+    try:
+        return check_cameras(cams)
+    except ValueError as e:
+        raise SystemExit(f"FP_CAMERAS: {e}")
+
+
+def save_cameras(path, cameras):
+    """Write a camera list (as check_cameras returns it) to the file FP_CAMERAS names: one camera per line, in the
+    form load_cameras reads. The new file takes the place of the old one in one step, so a reader never sees half of
+    it; where the folder cannot take a second file (a single file mounted into a container), the file is rewritten
+    in place. A new file is readable by its owner only, because addresses can carry passwords; an existing file keeps
+    its permissions. OSError when it cannot be written."""
+    rows = []
+    for c in cameras:
+        row = {"url": c["url"]}
+        if c["id"]:
+            row["id"] = c["id"]
+        if c["zones"]:
+            row["zones"] = c["zones"]
+        rows.append(" " + json.dumps(row))
+    data = ("[\n" + ",\n".join(rows) + "\n]\n" if rows else "[]\n").encode()
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode = 0o600
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+
+    def write(to):
+        fd = os.open(to, flags, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    tmp = path + ".tmp"
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        write(path)
+
+
+def camera_list(s):
+    """The camera list as the standing session `s` holds it now, zones as last set. The caller holds hub."""
+    return [{"url": s.urls[i], "id": s.sources[i]["id"], "zones": s.zones.get(i, [])} for i in range(s.cams)]
+
+
+def standing_session(cameras, old=None):
+    """A standing session for this camera list, not started yet. `old` is the standing session it takes the place of
+    (a client changed the list): the records GET /presence has finished stay, the slots get their new cameras. The
+    caller holds hub when there is an `old`."""
+    s = Session(len(cameras), None, 1.0, [{"url": c["url"], "id": c["id"]} for c in cameras], fresh=old is None)
+    if old:
+        presence.finish_open()      # a slot means another camera from here on
+        for label in old.names:
+            presence.set_name(label, None)
+    for i in range(max(len(cameras), old.cams if old else 0)):
+        c = cameras[i] if i < len(cameras) else None
+        presence.set_camera(i, c and c["id"])
+        presence.set_zones(i, c["zones"] if c else [])
+        if c and c["zones"]:
+            s.zones[i] = c["zones"]
+    return s
+
+
+standing_wake = threading.Event()   # the camera list was changed: run_standing looks at the session again at once
+# Held while the camera list is changed, and by run_standing while it starts fastpipe: so fastpipe is never started
+# for a list that has just been replaced. Also the order in which the file is written.
+edit_lock = threading.Lock()
+
+
+# Changing the camera list (FP_CAMERAS_EDIT). A client sends camera_add or camera_remove; the bridge
+#   - checks the new list as it checks the file at start (address, id, no id twice, at most FP_MAX_CAMS cameras);
+#   - writes the file. If that fails the client gets an error and nothing has changed;
+#   - puts a new standing session in place of the running one and stops fastpipe; run_standing starts it again at
+#     once, with the new list. The cameras keep their zones. The stored faces go with fastpipe, so their names are
+#     cleared, and frame numbers and track ids start again. Every video subscription ends (the slots may mean other
+#     cameras now); a page asks again when it has the new "session" event.
+# Every viewer gets {"event":"stopped","code":null,"restart_s":0,"reason":...} (when cameras were running) and a new
+# "session" event; the client that asked also gets {"event":"cameras_saved","cams":N}.
+# A camera has no slot of its own: removing one moves the cameras after it one slot down, and a camera without an id
+# is then reported under its new place in the list.
+def edit_cameras(client, what, msg):
+    """Carry out a client's camera_add or camera_remove. ValueError when it cannot be done; nothing has changed then."""
+    global session
+    with edit_lock:
+        with hub:
+            old = current()
+            cams = camera_list(old)
+        if what == "camera_add":
+            if len(cams) >= MAX_CAMS:
+                raise ValueError(f"the camera list is full: it holds {MAX_CAMS} cameras (FP_MAX_CAMS sets the limit)")
+            if msg.get("url") is None:
+                raise ValueError('camera_add takes the address: {"op":"camera_add","url":"rtsp://...","id":"gate"}')
+            cams.append({"url": msg["url"], "id": msg.get("id"), "zones": msg.get("zones")})
+        else:
+            cam = slot(msg, old)
+            if msg.get("id") is not None and msg["id"] != old.ids[cam]:
+                raise ValueError("the camera list has changed since this page read it: nothing was removed")
+            del cams[cam]
+        cams = check_cameras(cams)
+        try:
+            save_cameras(CAMERAS_FILE, cams)
+        except OSError as e:
+            raise ValueError(f"the camera list could not be saved ({e.strerror or e}): nothing was changed") from None
+        with hub:
+            ended = [(cam, c) for cam, subs in sorted(old.video.items()) for c in subs]
+            old.gone = True
+            new = standing_session(cams, old)
+            with session_lock:
+                session = new
+            for cam, c in ended:
+                c.send(json.dumps({"event": "video", "cam": cam, "state": "off",
+                                   "detail": "the camera list was changed"}))
+            if old.cams:
+                new.send(json.dumps({"event": "stopped", "code": None, "restart_s": 0,
+                                     "reason": "The camera list was changed. The pipeline is started again with it."
+                                     if cams else "The camera list is empty now. The pipeline is stopped."}))
+            new.send(session_event(new))
+        log(f"camera list changed by a client ({what}): {len(cams)} cameras ({', '.join(new.ids)}), saved")
+        old.stop()
+        standing_wake.set()
+    client.send(json.dumps({"event": "cameras_saved", "cams": len(cams)}))
+
+
+def save_zones():
+    """Write the camera list with the zones as they are now (FP_CAMERAS_EDIT: a client set zones). OSError when the
+    file cannot be written; the zones are in use all the same."""
+    with edit_lock:
+        with hub:
+            cams = camera_list(current())
+        save_cameras(CAMERAS_FILE, cams)
 
 
 # The standing session (FP_CAMERAS). The bridge starts fastpipe by itself, after the start-up self-check when that is
@@ -569,24 +732,34 @@ def load_cameras(path):
 # so their names are cleared, and frame numbers and track ids, which start again.
 # The viewers get {"event":"stopped","code":<exit code or null>,"restart_s":<wait>,"reason":<text>} and then a new
 # "session" event (ready false, no names). When fastpipe is up again its own ready, camera and zones events follow.
+# When a client changed the camera list (edit_cameras), fastpipe is started at once and the waits begin at 2 seconds
+# again. With an empty list nothing runs until a client adds a camera.
 def run_standing():
     global session
     if SELFCHECK:           # one fastpipe at a time on the GPU: let the start-up self-check finish
         selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
     step = 0
     while True:
-        s = current()
-        if s is None or s.quit:         # the bridge is shutting down
-            return
-        code = None
-        try:
-            s.launch()
-        except OSError as e:
-            why = f"fastpipe could not be started ({e.strerror or e})"
-        else:
-            s.done.wait()
-            if s.quit:
+        code = why = None
+        with edit_lock:
+            standing_wake.clear()       # every change so far shows in the session read next
+            s = current()
+            if s is None or s.quit:     # the bridge is shutting down
                 return
+            if s.cams:
+                try:
+                    s.launch()
+                except OSError as e:
+                    why = f"fastpipe could not be started ({e.strerror or e})"
+        if not s.cams:                  # an empty camera list: nothing to run until a client adds a camera
+            standing_wake.wait()
+            step = 0
+            continue
+        if why is None:
+            s.done.wait()
+            if s.quit:                  # stopped on purpose: the bridge shuts down, or the camera list was changed
+                step = 0
+                continue
             code = s.proc.returncode
             why = f"fastpipe exited with code {code}"
             if s.t_first is not None and s.t_out - s.t_first >= RESTART_OK_S:
@@ -594,19 +767,26 @@ def run_standing():
         wait = RESTART_S[min(step, len(RESTART_S) - 1)]
         step += 1
         with hub:
-            for label in s.names:
-                presence.set_name(label, None)
-            nxt = Session(s.cams, None, s.zoom, s.sources, prev=s)
-            nxt.t_next, nxt.why = time.monotonic() + wait, why
             with session_lock:
-                if session is not s:
-                    return
-                session = nxt
-            nxt.send(json.dumps({"event": "stopped", "code": code, "restart_s": wait,
-                                 "reason": f"The pipeline stopped ({why}). It is started again in {wait} s."}))
-            nxt.send(session_event(nxt))
+                mine = session is s
+            if mine:
+                for label in s.names:
+                    presence.set_name(label, None)
+                nxt = Session(s.cams, None, s.zoom, s.sources, prev=s)
+                nxt.t_next, nxt.why = time.monotonic() + wait, why
+                with session_lock:
+                    mine = session is s
+                    if mine:
+                        session = nxt
+            if mine:
+                nxt.send(json.dumps({"event": "stopped", "code": code, "restart_s": wait,
+                                     "reason": f"The pipeline stopped ({why}). It is started again in {wait} s."}))
+                nxt.send(session_event(nxt))
+        if not mine:                    # the camera list was changed, or the bridge shuts down: look again
+            step = 0
+            continue
         log(f"{why}; starting it again in {wait} s (restart {nxt.restarts})")
-        time.sleep(wait)
+        standing_wake.wait(wait)
 
 
 # ------------------------------------------------------------------------------------------------------ health probes
@@ -827,6 +1007,10 @@ def check_session(now):
          "last_result_age_s": None if s.t_out is None else round(now - s.t_out, 1), "unanswered_s": 0.0}
     if not s.owner:
         r.update(standing=True, restarts=s.restarts)
+        if not s.cams:      # FP_CAMERAS_EDIT and no camera yet: nothing to run
+            r.update(state="idle", detail="the camera list is empty")
+            r["cameras"] = []
+            return r
     # network cameras, without their addresses (those may carry passwords). An offline camera does not fail the probe:
     # restarting the service would not bring a camera back.
     r["cameras"] = [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or {"state": "connecting"}))
@@ -885,8 +1069,9 @@ def check_session(now):
 #                             Also: a network camera is online and no result came back for FP_STALL_S seconds.
 #                   exited    fastpipe ended on its own while the session was open: fails until that session is
 #                             closed (the page sends stop or start, or disconnects).
-#                   The standing session (FP_CAMERAS) is never idle. It adds "standing": true and "restarts": how
-#                   often fastpipe has ended and been set to start again, and has one more state:
+#                   The standing session (FP_CAMERAS) is idle only while its camera list is empty, which
+#                   FP_CAMERAS_EDIT allows. It adds "standing": true and "restarts": how often fastpipe has ended
+#                   and been set to start again since the list last changed, and has one more state:
 #                   restarting  fastpipe ended, or could not be started, and the wait before the next start runs:
 #                             fails. `detail` says why and how long the wait still is.
 # The file checks are read from disk on every request. Only the GPU answer is cached.
@@ -1089,6 +1274,8 @@ def zones_line(msg):
 def slot(msg, s):
     """The camera slot a command names, or ValueError."""
     cam = msg.get("cam")
+    if not s.cams:
+        raise ValueError("this session has no cameras yet")
     if type(cam) is not int or not 0 <= cam < s.cams:
         raise ValueError(f'"cam" is a camera slot of this session, a number from 0 to {s.cams - 1}')
     return cam
@@ -1139,10 +1326,18 @@ def command(client, mine, data):
                                 "message": 'a command is one JSON object with an "op", like {"op":"stop"}'}))
         return mine
     s = None                        # the session this command queued control lines for
+    keep = False                    # zones were set and the camera list is the bridge's to write: save them
     try:
         if STANDING and what in ("start", "stop", "camera"):
             raise ValueError(f'"{what}" is not available: this service runs a fixed list of cameras (FP_CAMERAS). '
-                             'A client can send zones, enroll and video.')
+                             'A client can send zones, enroll and video'
+                             + (", and camera_add and camera_remove to change the list." if CAMERAS_EDIT else "."))
+        if what in ("camera_add", "camera_remove"):
+            if not CAMERAS_EDIT:
+                raise ValueError(f'"{what}" is not available: the service changes its camera list for clients only '
+                                 'when it runs with FP_CAMERAS=<file> and FP_CAMERAS_EDIT=1')
+            edit_cameras(client, what, msg)
+            return mine
         if what == "start":
             return start(client, mine, msg)
         if what == "stop":          # ends the session this client started, never another client's
@@ -1172,6 +1367,7 @@ def command(client, mine, data):
                 cam = slot(msg, s)
                 if what == "zones":         # kept while fastpipe is down, and given to it when it is ready
                     s.set_zones(cam, zone_defs(msg.get("zones")))
+                    keep = CAMERAS_EDIT
                 else:
                     track, label, name = msg.get("track"), msg.get("label"), msg.get("name")
                     if type(track) is not int or not 0 <= track < 1 << 32:
@@ -1201,10 +1397,18 @@ def command(client, mine, data):
                 client.send(json.dumps({"event": "video", "cam": cam, "detail": why,
                                         "state": "rejected" if why else "on" if on else "off"}))
         else:
-            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll and video')
+            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, video, '
+                             'camera_add and camera_remove')
     except ValueError as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
         return mine
+    if keep:
+        try:
+            save_zones()
+        except OSError as e:
+            log("the camera list could not be saved:", e.strerror or e)
+            client.send(json.dumps({"event": "error", "message": "the zones are in use, but the camera list could not "
+                                                                 f"be saved ({e.strerror or e})"}))
     if s:
         s.settle()
     return mine
@@ -1369,15 +1573,13 @@ def main():
         log("the bridge has no login: whoever can reach this port can run the pipeline")
     if SELFCHECK:
         threading.Thread(target=run_selfcheck, daemon=True).start()
-    if cameras:
+    if STANDING:
         # the standing session exists from here on, so a client always finds one; run_standing starts fastpipe
-        s = Session(len(cameras), None, 1.0, [{"url": c["url"], "id": c["id"]} for c in cameras])
-        for i, c in enumerate(cameras):
-            if c["zones"]:
-                s.zones[i] = c["zones"]
-                presence.set_zones(i, c["zones"])
-        session = s
-        log(f"standing session: {len(cameras)} cameras ({', '.join(s.ids)}) from {CAMERAS_FILE}")
+        session = s = standing_session(cameras)
+        log(f"standing session: {len(cameras)} cameras ({', '.join(s.ids)}) from {CAMERAS_FILE}"
+            + (". Clients may change the list (FP_CAMERAS_EDIT)" if CAMERAS_EDIT else ""))
+        if CAMERAS_EDIT and HOST not in ("127.0.0.1", "localhost"):
+            log("whoever can reach this port can add and remove cameras")
         threading.Thread(target=run_standing, daemon=True).start()
     if os.environ.get("FP_WATCH_STDIN"):
         # started over ssh: when the connection goes away (stdin closes), stop the pipeline and exit

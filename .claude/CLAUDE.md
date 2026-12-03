@@ -47,12 +47,16 @@ it was built from are in `.claude/memory/`.
 - **Two ways to run a session.** A client starts it and it ends when that client's WebSocket closes. Or
   `FP_CAMERAS` names a JSON camera list: the service then runs those cameras with nobody connected, restarts the
   pipeline when it dies, and clients only watch, set zones and name faces.
+- **Changing the camera list from the page:** with `FP_CAMERAS_EDIT=1` as well, clients may add and remove
+  cameras (`camera_add`, `camera_remove`). The service writes the file and starts the pipeline again: about 10
+  seconds without results on the test GPU, and names are lost. No login. Run on the GPU by script, in the page
+  only against the stand-in, never in the container.
 - **Video back to clients** is for IP cameras only: the pipeline writes about one second of the camera's own
   encoded video per file (`--live-video`, format `FPV1`, each frame with the number of its result line), and the
   bridge forwards each file as one binary message to the clients that asked for that camera. The page decodes it
   with WebCodecs and shows it about 1.3 s late with the boxes of the same frame. Nothing is re-encoded.
 - **Service tests without a GPU:** `fastpipe-dev/live/test/test_bridge.py` runs the bridge against
-  `fake_fastpipe.py` (44 tests, about a minute).
+  `fake_fastpipe.py` (52 tests, about 80 seconds).
 - **IP cameras were tested only with a stand-in RTSP server** (`fastpipe-dev/live/test/rtsp_server.py`), never with a
   real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. A camera list of
   16 ran 15 minutes in the container with flat memory. The page's video playback was tried only against the

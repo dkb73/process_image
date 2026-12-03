@@ -22,8 +22,20 @@ ssh and opens `http://localhost:8765` (use Chrome). Ctrl-C in that terminal stop
 `start.sh` needs the GPU machine's address and ssh user: `LAPTOP=<address> LAPTOP_USER=<user> ./start.sh`, or put
 those two lines in `live/local.env` once (the file is not in git). It logs in with the ssh key
 `~/.ssh/id_ed25519` (`LAPTOP_KEY=<file>` names another) and never asks for a password. `PORT=<n>` changes the port
-and `NO_OPEN=1` leaves the browser closed. Of the Settings below it passes on only the port and `FP_REC`: to use
-any other, a camera list included, start `bridge.py` yourself on the GPU machine or use the container.
+and `NO_OPEN=1` leaves the browser closed. Of the Settings below it passes on only the port, `FP_REC`,
+`FP_CAMERAS` and `FP_CAMERAS_EDIT`: to use any other, start `bridge.py` yourself on the GPU machine or use the
+container.
+
+**Cameras kept in a file and changed from the page:**
+
+```bash
+FP_CAMERAS=/root/fastpipe/cameras.json FP_CAMERAS_EDIT=1 ./start.sh
+```
+
+The file is on the GPU machine and need not exist yet. The page then shows a **Cameras** list with a form: type a
+name and an `rtsp://` address and click Add camera, or click Remove beside one. The service writes the file and
+starts the pipeline again with the new list; at its next start it reads the file and runs those cameras with
+nobody connected.
 
 If the Docker container from [`../../fastpipe-deploy/`](../../fastpipe-deploy/README.md) runs on that machine, stop
 it first (`docker stop fastpipe`): both use port 8765, and `wsl_run.sh` stops every `bridge.py` it finds.
@@ -54,6 +66,10 @@ nothing to pick or start. Zones and names set on one page appear on every other 
 are kept by the service, not by the browser. While you are drawing a zone, the page does not take another page's
 zones for that camera; when you finish, your list replaces theirs.
 
+With `FP_CAMERAS_EDIT=1` as well, the page lists the cameras with their state and can add and remove them. A
+change stops every camera for about 10 seconds and clears the names given to faces. The page never shows an
+address again after it is added.
+
 ## How it works
 
 ```
@@ -78,6 +94,9 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 - With `FP_CAMERAS=<file>` the bridge starts the cameras in that file by itself and starts `fastpipe` again when it
   ends (after 2, 4, 8, 16, then every 30 seconds). Clients cannot start, stop or change cameras; they watch, and
   may set zones, name faces and take video.
+- With `FP_CAMERAS_EDIT=1` as well, a client may add and remove cameras (`camera_add`, `camera_remove`). The bridge
+  checks the new list, writes the file, stops `fastpipe` and starts it with the new list. Zones a client sets are
+  written to the file too. The file may be missing or empty at start.
 - `presence.py` sums the result lines into one record per camera, zone and second for `GET /presence`:
   `{"CamID":"gate","ZoneID":"1","Time_stamp":"2026-12-02T21:46:50Z","Users":["alice"],"Unknown":14}`.
 
@@ -106,7 +125,7 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 | `test/live_run.py` | laptop (WSL) | Runs `fastpipe --live` on a mix of pushed and IP cameras, checks zones and video pieces, compares two runs box by box |
 | `test/rtsp_session.py` | laptop (WSL) | Runs one session of IP cameras through the service, or attaches to a camera list's session (`--watch`), and prints its events, video pieces, `/readyz` and `/presence` |
 | `test/fake_fastpipe.py` | anywhere | A stand-in for `fastpipe --live` with no GPU: same command line, control lines, events and video pieces |
-| `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`, 44 tests, about a minute) |
+| `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`, 52 tests, about 80 seconds) |
 | `test/test_presence.py` | anywhere | Unit tests of `presence.py` (`python3 test/test_presence.py`) |
 | `local.env` | Mac | Your `LAPTOP`, `LAPTOP_USER` and, if needed, `LAPTOP_KEY` (not in git) |
 | `screenshot.jpg` | Mac | If present: a picture of the page. Not in git, because it shows faces |
@@ -164,7 +183,8 @@ The `session` check, by `state`:
 | `exited` | `fastpipe` ended on its own while the session was open. `exit_code` is its exit code, negative for a signal | fails until the session is closed: the page sends `stop` or `start`, or disconnects |
 | `restarting` | Camera list only: `fastpipe` ended or could not be started, and the wait before the next start is running. `detail` says why and how long. `restarts` counts these | fails until `fastpipe` runs again |
 
-With a camera list the session is never `idle`: before the first start it is `starting`.
+With a camera list the session is `idle` only when the list is empty, which `FP_CAMERAS_EDIT` allows; otherwise it
+is `starting` before the first start.
 
 `cams` is the number of cameras, `age_s` the seconds since `start`, `frames_in` the pushed frames handed to
 `fastpipe` (it stays 0 with IP cameras only), `results_out` the result lines it returned, `last_result_age_s` the seconds since the last result (`null` before the
@@ -201,6 +221,7 @@ Environment variables of `bridge.py`:
 | `FP_PIPES` | `/tmp/fplive` | Working folder: the camera pipes, the video pieces on their way to clients (deleted as they are sent; left-over ones are removed at every start of the pipeline) and the self-check's files |
 | `FP_MAX_CAMS` | `16` | Most cameras one session may ask for, 1 to 64. Not a number: the bridge does not start |
 | `FP_CAMERAS` | unset | A JSON file with the cameras the service runs by itself: `[{"url": "rtsp://...", "id": "gate", "zones": [...]}]`. Clients then cannot start or stop anything. The file holds camera passwords, so keep it private. The format and the rules are in `API.md` |
+| `FP_CAMERAS_EDIT` | `0` | `1`, with `FP_CAMERAS`: clients may add and remove cameras, and the bridge writes the file (new file: readable by its owner only). The file may then be missing or `[]` at start. Every change starts the pipeline again. There is no login: whoever can reach the port can change the list |
 | `FP_RESTART_OK_S` | `60` | Camera list: after a run that returned results this long, the wait before the next start is 2 seconds again |
 | `FP_RTSP_TRANSPORT` | `tcp` | Read by `fastpipe`: how IP camera video travels, for every camera. `udp` was tested on one machine only, where no packet is lost |
 | `FP_START_GRACE_S` | `60` | Seconds a new session may take to send `ready` before `/readyz` fails |
@@ -244,7 +265,10 @@ To try the service and the page with no GPU at all, on any machine: make `FP_BIN
   list (`FP_CAMERAS`) keeps running.
 - Video comes back for IP cameras only, as the camera encoded it. The page needs a browser with `VideoDecoder` for
   that codec; it was tried in Chromium on a Mac only.
-- Names do not survive a restart of the pipeline, and zones set by a client do not survive a restart of the service.
+- Names do not survive a restart of the pipeline. Zones set by a client do not survive a restart of the service,
+  except with `FP_CAMERAS_EDIT`, which writes them to the camera list.
+- Adding or removing a camera (`FP_CAMERAS_EDIT`) starts the pipeline again: every camera stops for about 10
+  seconds and names are lost. A camera cannot be changed in place: remove it and add it again.
 - The bridge has no login. By default it listens only on the laptop's loopback address, so it is reachable only
   through the ssh tunnel. `FP_HOST` changes the address (see Settings).
 
@@ -280,6 +304,8 @@ On the test laptop (RTX 3060 Laptop), with `test/rtsp_server.py` serving recorde
 | 32 / 48 cameras through the container, 30 s | 29.8 results a second on every camera; GPU 40% / 80%, video decoder 55% / 95% |
 | Camera list of 16 cameras in the container for 15 minutes, one viewer taking all 16 videos | 30.0 results a second on every camera; 908 pieces and 27,065 frames of video per camera, every frame numbered, none malformed; `/presence` held its 600 seconds. Memory: see below |
 | The pipeline killed inside that container | `restarting` one second later, all 16 cameras online again within 20 s; Docker kept calling the container `healthy` |
+| Camera list changed by a client (`FP_CAMERAS_EDIT`), the file missing at start: three cameras added one by one (H.264 720p, H.265 1080p, H.264 1080p), zones set, the first removed | Each change was saved within 0.1 to 2.2 s; every camera gave results again 8.4 to 9.5 s after it. A second camera with a used id was refused. Zones moved with their camera to its new place and were in the file; video came 1.0 s after it was asked for; `/presence` kept the removed camera's records. The file was readable by its owner only, and no address was in the log |
+| The service started again on the file it wrote, nobody connected | Both cameras online and `/presence` filling 15 s later |
 | 48 cameras started at once: the frame rate each is announced with | First container run: 8 of the 48 were "corrected" to a wrong rate (38 instead of 30), because frames were still arriving in a backlog while the rate was measured. After the change (a second measurement has to agree): all 48 announced once at 30 fps, pipeline alone and through the container (29.9 results a second each, GPU 76%, video decoder 90%) |
 
 **Memory over time.** In the 15-minute container run the pipeline stayed at 2,216 MB and the service at 27 to 28 MB
@@ -298,4 +324,7 @@ longer than 15 minutes was made.
 - Browsers other than Chromium on a Mac.
 - On the GPU, a second restart in a row: the waits of 4 seconds and longer, and the return to 2 seconds after a
   good run, were tried with the stand-in pipeline only (`test/test_bridge.py`).
+- Changing the camera list from the page on the GPU. The page's list was tried against the stand-in pipeline on
+  a Mac; on the GPU the commands were sent by a script. `FP_CAMERAS_EDIT` was not run in the container, and not
+  with two clients changing the list at once on the GPU, nor with more than three cameras.
 - A run of hours, and more than one viewer taking video at once on the GPU.

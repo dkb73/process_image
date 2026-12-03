@@ -621,6 +621,16 @@ class Standing(unittest.TestCase):
         self.assertEqual([c for c in self.b.controls() if c.startswith("C")], ["C 0 " + GATE, "C 1 " + LOBBY])
         self.assertEqual(v.got(event("stopped")), [])
 
+    def test_list_cannot_be_changed_without_the_setting(self):
+        v = self.b.viewer()
+        self.assertEqual(v.wait(event("session"))["editable"], False)
+        for refused in ({"op": "camera_add", "url": LOBBY, "id": "x"}, {"op": "camera_remove", "cam": 0}):
+            v.raw(json.dumps(refused))
+            self.assertIn("FP_CAMERAS_EDIT", v.wait(event("error"))["message"])
+        v.wait(result(1))
+        self.assertEqual(len(self.b.get("/readyz")[1]["checks"]["session"]["cameras"]), 2)
+        self.assertEqual(v.got(event("stopped")), [])
+
     def test_two_viewers_and_one_leaves(self):
         a, b = self.b.viewer(), self.b.viewer()
         for v in (a, b):
@@ -890,6 +900,217 @@ class Restart(unittest.TestCase):
         self.assertEqual((checks["session"]["state"], checks["session"]["restarts"]), ("running", 0))
 
 
+class EditList(unittest.TestCase):
+    """FP_CAMERAS with FP_CAMERAS_EDIT: clients add and remove cameras, and the bridge writes the file."""
+
+    def bridge(self, cameras, **env):
+        b = Bridge(cameras=cameras, env=dict({"FP_CAMERAS_EDIT": "1"}, **env))
+        self.file = os.path.join(b.dir, "cameras.json")
+
+        def close():
+            text = b.close()
+            for part in (SECRET, "10.0.0.5", "10.0.0.6"):
+                self.assertNotIn(part, text)
+            self.assertNotIn("Traceback", text)
+
+        self.addCleanup(close)
+        return b
+
+    def saved(self):
+        with open(self.file) as f:
+            return json.load(f)
+
+    def test_add_remove_and_start_from_nothing(self):
+        t0 = int(time.time())
+        b = self.bridge([{"id": "gate", "url": GATE, "zones": [LEFT]}])
+        v = b.viewer()
+        s = v.wait(event("session"))
+        self.assertEqual((s["editable"], s["cams"]), (True, 1))
+        v.wait(result(0))
+        v.raw(json.dumps({"op": "enroll", "cam": 0, "track": 1, "label": 3, "name": "carol"}))
+        v.wait(event("name", label=3, name="carol"))
+        v.raw('{"op":"video","cam":0,"on":true}')
+        v.wait(event("video", cam=0, state="on"))
+        until(lambda: b.get(f"/presence?since={t0}&cam=gate")[1])
+
+        # add a camera: saved, and the pipeline is started again with both
+        n0 = len(b.controls())
+        v.raw(json.dumps({"op": "camera_add", "url": LOBBY, "id": "lobby"}))
+        self.assertEqual(v.wait(event("video", cam=0, state="off"))["detail"], "the camera list was changed")
+        stopped = v.wait(event("stopped"))
+        self.assertEqual((stopped["code"], stopped["restart_s"]), (None, 0))
+        s = v.wait(event("session"))
+        self.assertEqual((s["cams"], s["ready"], s["names"], [c["id"] for c in s["cameras"]]),
+                         (2, False, {}, ["gate", "lobby"]))
+        self.assertEqual(sorted(s["zones"]), ["0"])
+        self.assertEqual(v.wait(event("cameras_saved"))["cams"], 2)
+        self.assertEqual(v.wait(event("ready"))["cams"], 2)
+        v.wait(event("camera", cam=1, state="online"))
+        v.wait(result(1))
+        self.assertEqual(self.saved(), [{"url": GATE, "id": "gate", "zones": [dict(LEFT, pts=[[0.0, 0.0], [0.5, 0.0],
+                                                                                    [0.5, 1.0], [0.0, 1.0]])]},
+                                        {"url": LOBBY, "id": "lobby"}])
+        after = [c.split()[:3] for c in b.controls(n0)]
+        self.assertEqual(after[:4], [["Q"], ["C", "0", GATE], ["C", "1", LOBBY], ["Z", "0", "1"]])
+        self.assertNotIn(["V", "0", "1"], after)                # the video subscription ended with the old list
+        r = b.session()
+        self.assertEqual((r["ok"], r["state"], r["cams"], r["restarts"]), (True, "running", 2, 0))
+        until(lambda: b.get(f"/presence?since={t0}&cam=lobby")[1])
+
+        # zones a viewer sets are saved too
+        v.raw(json.dumps({"op": "zones", "cam": 1, "zones": [RIGHT]}))
+        v.wait(event("zones_set", cam=1))
+        until(lambda: self.saved()[1].get("zones") == [dict(RIGHT, pts=[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]])])
+
+        # the slot no longer holds the camera the page means: nothing is removed
+        v.raw(json.dumps({"op": "camera_remove", "cam": 0, "id": "lobby"}))
+        self.assertIn("has changed", v.wait(event("error"))["message"])
+        self.assertEqual(len(self.saved()), 2)
+
+        # remove the first camera: the second one moves to slot 0 with its zones
+        v.raw(json.dumps({"op": "camera_remove", "cam": 0, "id": "gate"}))
+        s = v.wait(event("session"))
+        self.assertEqual((s["cams"], [c["id"] for c in s["cameras"]], sorted(s["zones"])), (1, ["lobby"], ["0"]))
+        self.assertEqual(s["zones"]["0"][0]["id"], 2)
+        self.assertEqual(v.wait(event("cameras_saved"))["cams"], 1)
+        self.assertEqual(v.wait(event("ready"))["cams"], 1)
+        v.wait(result(0))
+        self.assertEqual([c.get("id") for c in self.saved()], ["lobby"])
+
+        # remove the last one: nothing runs, and the service is still ready
+        v.raw(json.dumps({"op": "camera_remove", "cam": 0}))
+        s = v.wait(event("session"))
+        self.assertEqual((s["cams"], s["cameras"], s["ready"]), (0, [], False))
+        self.assertEqual(v.wait(event("cameras_saved"))["cams"], 0)
+        self.assertEqual(self.saved(), [])
+        r = b.session()         # (the whole probe is 503 here anyway: this machine has no GPU)
+        self.assertEqual((r["ok"], r["state"], r["cams"], r["cameras"]), (True, "idle", 0, []))
+        for refused in ({"op": "zones", "cam": 0, "zones": []}, {"op": "camera_remove", "cam": 0}):
+            v.raw(json.dumps(refused))
+            self.assertIn("no cameras", v.wait(event("error"))["message"])
+
+        # and from nothing: the first camera starts the pipeline
+        n = v.mark()
+        v.raw(json.dumps({"op": "camera_add", "url": GATE}))
+        s = v.wait(event("session"))
+        self.assertEqual((s["cams"], s["cameras"][0]["id"]), (1, "0"))
+        self.assertEqual(v.got(event("stopped"), n), [])        # nothing was running, so nothing stopped
+        v.wait(event("ready"))
+        v.wait(result(0))
+        self.assertEqual(self.saved(), [{"url": GATE}])
+        # what GET /presence had finished before the changes is still there
+        ids = {r["CamID"] for r in b.get(f"/presence?since={t0}")[1]}
+        self.assertTrue({"gate", "lobby"} <= ids, ids)
+        text = json.dumps(v.got(lambda m: isinstance(m, dict)))
+        for part in (SECRET, "10.0.0.5", "10.0.0.6", "rtsp"):
+            self.assertNotIn(part, text)
+
+    def test_refused_changes_change_nothing(self):
+        b = self.bridge([{"id": "gate", "url": GATE}, {"url": LOBBY}], FP_MAX_CAMS="2")
+        before = self.saved()
+        v = b.viewer()
+        v.wait(event("session"))
+        v.wait(result(1))
+        n0 = len(b.controls())
+        v.raw(json.dumps({"op": "camera_add", "url": LOBBY, "id": "third"}))
+        self.assertIn("full", v.wait(event("error"))["message"])
+        v.raw(json.dumps({"op": "camera_remove", "cam": 2}))
+        self.assertIn("0 to 1", v.wait(event("error"))["message"])
+        v.raw(json.dumps({"op": "camera_remove"}))
+        v.wait(event("error"))
+        self.assertEqual(self.saved(), before)
+        v.raw(json.dumps({"op": "camera_remove", "cam": 1}))
+        v.wait(event("cameras_saved"))
+        v.wait(event("ready"))
+        n1 = v.mark()
+        for bad, part in (({"op": "camera_add"}, "takes the address"),
+                          ({"op": "camera_add", "url": 5}, "camera 1"),
+                          ({"op": "camera_add", "url": "http://10.0.0.6/x"}, "rtsp://"),
+                          ({"op": "camera_add", "url": LOBBY + " x"}, "no blanks"),
+                          ({"op": "camera_add", "url": LOBBY, "id": "gate"}, "another camera"),
+                          ({"op": "camera_add", "url": LOBBY, "id": 7}, "camera id"),
+                          ({"op": "camera_add", "url": LOBBY, "zones": "all"}, "zones")):
+            v.raw(json.dumps(bad))
+            self.assertIn(part, v.wait(event("error"))["message"], bad)
+        self.assertEqual(self.saved(), [{"url": GATE, "id": "gate"}])
+        v.wait(result(0))
+        self.assertEqual(v.got(event("session"), n1) + v.got(event("stopped"), n1), [])
+        self.assertEqual([c for c in b.controls(n0) if c.startswith("C")], ["C 0 " + GATE])
+        self.assertEqual(b.session()["state"], "running")
+
+    def test_killed_pipeline_after_a_change(self):
+        b = self.bridge([{"id": "gate", "url": GATE}])
+        v = b.viewer()
+        v.wait(event("session"))
+        v.raw(json.dumps({"op": "camera_add", "url": LOBBY, "id": "lobby"}))
+        v.wait(event("cameras_saved"))
+        v.wait(event("ready"))
+        v.wait(result(1))
+        with open(b.pidfile) as f:
+            pid = int(f.read())
+        os.kill(pid, signal.SIGKILL)
+        self.assertEqual(v.wait(event("stopped"))["restart_s"], 2)      # it died by itself: the usual wait
+        self.assertEqual(v.wait(event("session"))["cams"], 2)
+        self.assertEqual(b.session()["state"], "restarting")
+        # a change of the list during that wait starts the pipeline at once
+        t0 = time.monotonic()
+        v.raw(json.dumps({"op": "camera_remove", "cam": 0, "id": "gate"}))
+        v.wait(event("cameras_saved"))
+        self.assertEqual(v.wait(event("ready"))["cams"], 1)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        v.wait(result(0))
+        r = b.session()
+        self.assertEqual((r["state"], r["cams"], r["restarts"], [c["id"] for c in r["cameras"]]),
+                         ("running", 1, 0, ["lobby"]))
+
+    def test_no_file_yet(self):
+        folder = tempfile.mkdtemp(prefix="fplist")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "cameras.json")
+        b = self.bridge(None, FP_CAMERAS=path)
+        self.assertEqual(b.get("/readyz")[1]["checks"]["session"]["state"], "idle")
+        v = b.viewer()
+        s = v.wait(event("session"))
+        self.assertEqual((s["standing"], s["editable"], s["cams"]), (True, True, 0))
+        self.assertFalse(os.path.exists(path))
+        v.raw(json.dumps({"op": "camera_add", "url": GATE, "id": "gate"}))
+        v.wait(event("cameras_saved"))
+        v.wait(result(0))
+        with open(path) as f:
+            self.assertEqual(json.load(f), [{"url": GATE, "id": "gate"}])
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)          # the address carries a password
+        self.assertEqual(os.listdir(folder), ["cameras.json"])          # no half-written file is left
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write anywhere")
+    def test_file_that_cannot_be_written(self):
+        b = self.bridge([{"id": "gate", "url": GATE}])
+        v = b.viewer()
+        v.wait(event("session"))
+        v.wait(result(0))
+        n = v.mark()
+        os.chmod(self.file, 0o400)
+        os.chmod(b.dir, 0o500)
+        self.addCleanup(os.chmod, b.dir, 0o700)
+        v.raw(json.dumps({"op": "camera_add", "url": LOBBY}))
+        self.assertIn("could not be saved", v.wait(event("error"))["message"])
+        v.raw(json.dumps({"op": "zones", "cam": 0, "zones": [LEFT]}))
+        v.wait(event("zones_set", cam=0))                               # the zones are in use all the same
+        self.assertIn("could not be saved", v.wait(event("error"))["message"])
+        v.wait(result(0))
+        self.assertEqual(v.got(event("session"), n) + v.got(event("stopped"), n), [])
+        self.assertEqual(self.saved(), [{"url": GATE, "id": "gate"}])
+        self.assertEqual(b.session()["cams"], 1)
+
+    def test_bad_file_still_ends_the_bridge(self):
+        b = Bridge(cameras='[{"url": "%s"' % GATE, env={"FP_CAMERAS_EDIT": "1"}, wait=False)
+        try:
+            code = b.proc.wait(15)
+        finally:
+            text = b.close()
+        self.assertNotEqual(code, 0)
+        self.assertIn("not JSON", text)
+
+
 class SlowViewer(unittest.TestCase):
     def test_slow_viewer_is_closed_and_holds_nobody_up(self):
         d = tempfile.mkdtemp(prefix="fph264")
@@ -1090,6 +1311,29 @@ class Parts(unittest.TestCase):
         s._video_piece('{"event":"video","cam":"0","file":"%s"}' % write(inside))
         self.assertTrue(os.path.exists(inside))
         self.assertEqual(got, [])
+
+    def test_camera_list_is_written_as_it_is_read(self):
+        folder = tempfile.mkdtemp(prefix="fplist")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "cameras.json")
+        cams = bridge.check_cameras([{"url": GATE, "id": "gate", "zones": [LEFT, RIGHT]}, {"url": LOBBY}])
+        bridge.save_cameras(path, cams)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as f:
+            text = f.read()
+        self.assertEqual(text.count("\n"), 4)                   # one camera per line, between the brackets
+        self.assertEqual(bridge.check_cameras(json.loads(text)), cams)
+        os.chmod(path, 0o640)                                   # the owner chose who may read it: that stays
+        bridge.save_cameras(path, cams[:1])
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        bridge.save_cameras(path, [])
+        with open(path) as f:
+            self.assertEqual(json.load(f), [])
+        self.assertEqual(os.listdir(folder), ["cameras.json"])
+        with self.assertRaises(ValueError) as e:
+            bridge.check_cameras([{"url": LOBBY}, {"url": GATE + " x"}])
+        self.assertIn("camera 1", str(e.exception))
+        self.assertNotIn(SECRET, str(e.exception))
 
     def test_zone_defs(self):
         self.assertEqual(bridge.zone_defs([{"id": 3, "name": " A ", "pts": [[-1, 0], [2, 0.123456789], [1, 1]]},

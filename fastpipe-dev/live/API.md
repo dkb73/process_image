@@ -9,7 +9,8 @@ WebSocket. Both kinds can be in the same session. On request the service also pa
 a second at a time, with every frame numbered like its result.
 
 The cameras are either named by the client that starts a session, or listed in a file the service reads when it
-starts (`FP_CAMERAS`); it then keeps them running by itself, with or without a client.
+starts (`FP_CAMERAS`); it then keeps them running by itself, with or without a client. With `FP_CAMERAS_EDIT` a
+client may add cameras to that file and remove them.
 
 The service is `bridge.py` (this folder) with the `fastpipe` pipeline behind it. It listens on port 8765.
 
@@ -276,10 +277,10 @@ Besides results, the service sends events. An event always has an `event` field;
 | `enrolled` | `{"event":"enrolled","cam":0,"track":7,"label":2}` | The face was stored |
 | `enroll_failed` | `{"event":"enroll_failed","cam":0,"track":7,"label":2}` | The face could not be stored within 8 seconds |
 | `log` | `{"event":"log","line":"[engine] ..."}` | A line the pipeline printed. For information only |
-| `stopped` | `{"event":"stopped","code":0}` | The session ended. `code` is the pipeline's exit code, 0 after a `stop`. `reason` is added when another client's `start` ended it. With a camera list: the pipeline ended and is started again in `restart_s` seconds; `reason` says why, and `code` is `null` when the pipeline could not be launched |
-| `video` | `{"event":"video","cam":0,"state":"on","detail":""}` | The answer to a `video` command; also sent with `off` when the camera in that slot was changed |
+| `stopped` | `{"event":"stopped","code":0}` | The session ended. `code` is the pipeline's exit code, 0 after a `stop`. `reason` is added when another client's `start` ended it. With a camera list: the pipeline ended and is started again in `restart_s` seconds; `reason` says why, and `code` is `null` when the pipeline could not be launched or when a client changed the camera list (`restart_s` is then 0) |
+| `video` | `{"event":"video","cam":0,"state":"on","detail":""}` | The answer to a `video` command; also sent with `off` when the camera in that slot was changed, or the camera list was |
 | `error` | `{"event":"error","message":"..."}` | The message you sent could not be carried out: a `start` that could not start the pipeline, a command with a wrong field, or a message that is not a command. The connection stays open |
-| `session`, `zones_set`, `name` | | Only with a camera list: see the next section |
+| `session`, `zones_set`, `name`, `cameras_saved` | | Only with a camera list: see the next section |
 
 ## Cameras the service runs by itself (`FP_CAMERAS`)
 
@@ -295,7 +296,7 @@ without a client:
 `url` is required; `id` and `zones` are optional and mean what they mean in `start` and `zones`. The list holds 1 to
 `FP_MAX_CAMS` cameras and no `id` twice; a camera without `id` is named by its position (`"0"`, `"1"`, ...), and
 that name counts too. A list that cannot be used stops the service at start-up with a message that names the entry
-and the reason, never the address.
+and the reason, never the address. The service reads the file once, when it starts.
 
 What is different from a session a client starts:
 
@@ -304,7 +305,7 @@ What is different from a session a client starts:
 - A viewer first gets one `session` event, then every result and event of every camera:
 
   ```json
-  {"event":"session","standing":true,"ready":true,"cams":2,
+  {"event":"session","standing":true,"editable":false,"ready":true,"cams":2,
    "cameras":[{"cam":0,"id":"gate","state":"online","w":1280,"h":720,"fps":30.0,"codec":"h264","detail":""},
               {"cam":1,"id":"lobby","state":"offline","w":0,"h":0,"fps":0,"codec":"","detail":"cannot connect: Connection refused; next try in 4 s"}],
    "zones":{"0":[{"id":1,"pts":[[0.0,0.0],[0.5,0.0],[0.5,1.0],[0.0,1.0]],"name":"Door"}]},
@@ -313,7 +314,8 @@ What is different from a session a client starts:
 
   `ready` is false while the pipeline is starting. `zones` holds the cameras that have zones; `names` the stored
   faces by `label`. No address is in it. A camera that has not reported yet is `connecting`; while the pipeline is
-  down every camera is `offline` with the detail `the pipeline is not running`.
+  down every camera is `offline` with the detail `the pipeline is not running`. `editable` says whether clients may
+  change the list (below).
 - A viewer may send `zones`, `enroll` and `video`. `start`, `stop` and `camera` are answered with `error`, and
   video frames a viewer pushes are ignored.
 - What one viewer sets, all see: a `zones` command is passed on as
@@ -326,9 +328,42 @@ What is different from a session a client starts:
 - While the pipeline is down, `zones` and `video` are taken and applied when it is back; `enroll` is answered
   with `error`.
 - Zones set by a client are kept in memory only: after the service itself restarts, the zones are the file's again.
+  With `FP_CAMERAS_EDIT` they are written to the file instead.
 - The detector setting is the one for far-away faces (`zoom` 1.0).
 - While the pipeline waits to be started again, `/readyz` answers 503. A container health check on it turns
   `unhealthy` only if that lasts through three checks in a row (about 90 seconds).
+
+### Changing the list from a client (`FP_CAMERAS_EDIT`)
+
+Set `FP_CAMERAS_EDIT=1` as well and the file becomes the service's to write. The `session` event then says
+`"editable": true`, and any client may send:
+
+```json
+{"op":"camera_add","url":"rtsp://user:password@192.168.1.22:554/stream1","id":"yard"}
+{"op":"camera_remove","cam":0,"id":"gate"}
+```
+
+- `camera_add` puts a camera at the end of the list. `id` and `zones` are optional, as in the file.
+- `camera_remove` takes out the camera in slot `cam`. `id` is optional: when it is given and that slot holds another
+  camera by now (somebody else changed the list), nothing is removed.
+- The service checks the new list as it checks the file at start, writes the file, and **starts the pipeline again**
+  with the new list. On the test GPU, with one to three cameras, every camera gave results again 8 to 10 seconds
+  after the change.
+- The client that asked gets `{"event":"cameras_saved","cams":3}`. Every viewer gets
+  `{"event":"stopped","code":null,"restart_s":0,"reason":"..."}` (if cameras were running), a `video` event `off`
+  for each video it was taking, and a new `session` event; then `ready` and the cameras' events, as after any start.
+- A change that is refused is answered with `error` and changes nothing: a bad address or `id`, an `id` already in
+  the list, a full list, or a file that cannot be written.
+- The cameras keep their zones. Stored faces go with the pipeline, so their names are cleared, and frame numbers and
+  track IDs start again. Video has to be asked for again.
+- A slot is a place in the list. Removing a camera moves the ones after it one slot down, and a camera without `id`
+  is then reported under its new place. Give every camera an `id`.
+- The file may be missing or hold `[]`. The service then runs nothing (`/readyz`: session `idle`, passing) until the
+  first `camera_add`. A file it creates is readable by its owner only; an existing file keeps its permissions.
+- The `/presence` records that were finished before a change are kept.
+- An address is taken and never given back. To change a camera's address, remove the camera and add it again.
+- **There is no login**: whoever can reach the port can add and remove cameras. Without `FP_CAMERAS_EDIT`, the
+  default, `camera_add` and `camera_remove` are answered with `error`.
 
 ## `GET /presence`: who is where, second by second
 
@@ -447,8 +482,9 @@ The `session` check has a `state`:
 While a session is open, `session` also carries `cams`, `age_s`, `frames_in` (pushed frames only), `results_out`,
 `last_result_age_s` and `unanswered_s`, and `exit_code` once the pipeline has exited. `cameras` lists each IP camera
 with its `cam`, `id`, `state`, size and frame rate, without its address; a camera that has not reported yet is
-`connecting` and has only `cam`, `id` and `state`. With a camera list the session is never `idle`, and it adds
-`"standing": true` and `restarts`, the number of times the pipeline has ended and been set to start again.
+`connecting` and has only `cam`, `id` and `state`. With a camera list the session is `idle` only while the list is
+empty (`FP_CAMERAS_EDIT`), and it adds `"standing": true` and `restarts`, the number of times the pipeline has ended
+and been set to start again since the list last changed.
 
 For IP cameras, `stalled` means: a camera is online and no result came back for 10 seconds. **An offline camera does
 not fail the probe.** Restarting the service would not bring a camera back, so watch `cameras` for that instead.
@@ -498,13 +534,14 @@ uses them and the full list of what was tested are in
   codec (H.265 is not in every browser).
 - On the test machine (RTX 3060 Laptop) 16, 32 and 48 IP cameras at 720p 30 fps kept every frame; 64 lost about a
   fifth. The numbers are in [`README.md`](README.md#ip-cameras-what-was-measured).
-- A camera address can carry a password. The service keeps it in memory only and never prints or returns it, but it
-  arrives over the WebSocket in the clear.
+- A camera address can carry a password. The service never prints or returns it, and keeps it in memory only,
+  except that with `FP_CAMERAS_EDIT` it writes it to the camera list file. It arrives over the WebSocket in the
+  clear.
 - Up to 64 faces are detected per frame.
 - Up to 300 stored faces (`label` 0 to 299), and they are forgotten when the session stops.
 - The service has no login. By default it listens only on the machine's own loopback address, so it is reachable
   only from that machine or through an ssh tunnel (`start.sh` sets one up). `FP_HOST` changes the address; whoever
-  can reach the port can run the pipeline.
+  can reach the port can run the pipeline and, with `FP_CAMERAS_EDIT`, change the camera list.
 
 ## Underneath: the pipeline's own interface
 

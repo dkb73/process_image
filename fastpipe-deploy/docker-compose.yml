@@ -15,6 +15,8 @@
 #   FP_CAMERAS_FILE  a JSON camera list on the host. With it the service runs those cameras by itself and clients
 #                    only watch (format: fastpipe-dev/live/API.md). The file holds camera passwords: keep it private,
 #                    readable by uid 10001. Also remove the "#" in front of its volume line below.
+#   FP_CAMERAS_EDIT  1 = clients may add and remove cameras and the service writes the list (no login). Then give
+#                    FP_CAMERAS_FILE any value and use the folder line below, not the file line. Not run in a container.
 name: fastpipe
 
 services:
@@ -38,6 +40,7 @@ services:
       FP_MAX_CAMS: ${FP_MAX_CAMS:-16}
       # The camera list inside the container; empty means clients start their own sessions.
       FP_CAMERAS: ${FP_CAMERAS_FILE:+/config/cameras.json}
+      FP_CAMERAS_EDIT: ${FP_CAMERAS_EDIT:-0}
       # compute: CUDA and TensorRT. utility: nvidia-smi. video: NVDEC, which decodes the cameras.
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
     volumes:
@@ -50,6 +53,8 @@ services:
       # - /path/to/clips:/clips:ro
       # The camera list (FP_CAMERAS_FILE above):
       # - ${FP_CAMERAS_FILE}:/config/cameras.json:ro
+      # Or, with FP_CAMERAS_EDIT=1, a folder the service may write cameras.json into (writable by uid 10001):
+      # - /path/to/config:/config
     deploy:
       resources:
         reservations:

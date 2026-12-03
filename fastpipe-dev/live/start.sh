@@ -7,6 +7,8 @@
 # through the ssh connection.
 #   LAPTOP=<address of the GPU machine>  LAPTOP_USER=<ssh user>  PORT=8765  NO_OPEN=1 (do not open the browser)
 #   FP_REC=rec_r50_fp16.plan (another recogniser engine; default EdgeFace-S)
+#   FP_CAMERAS=/root/fastpipe/cameras.json (a camera list on the GPU machine: the service runs those cameras itself)
+#   FP_CAMERAS_EDIT=1 (with FP_CAMERAS: the page may add and remove cameras, and the service writes the file)
 # Put your own values in live/local.env (not in git) to avoid typing them:  LAPTOP=...  LAPTOP_USER=...
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$DIR/local.env" ] && . "$DIR/local.env"
@@ -24,4 +26,4 @@ echo "Page: http://localhost:$PORT   (Ctrl-C to stop)"
 # the page needs Chrome's video encoder; fall back to the default browser if Chrome is not installed
 if [ -z "$NO_OPEN" ]; then (sleep 2; open -a "Google Chrome" "http://localhost:$PORT" 2>/dev/null || open "http://localhost:$PORT") & fi
 exec ssh "${OPTS[@]}" -o ExitOnForwardFailure=yes -L "$PORT:127.0.0.1:$PORT" "$LUSER@$LAPTOP" \
-  "wsl -d Ubuntu-24.04 -u root -e env FP_PORT=$PORT ${FP_REC:+FP_REC=$FP_REC} bash /mnt/e/bench/fastpipe-dev/live/wsl_run.sh"
+  "wsl -d Ubuntu-24.04 -u root -e env FP_PORT=$PORT ${FP_REC:+FP_REC=$FP_REC} ${FP_CAMERAS:+FP_CAMERAS=$FP_CAMERAS} ${FP_CAMERAS_EDIT:+FP_CAMERAS_EDIT=$FP_CAMERAS_EDIT} bash /mnt/e/bench/fastpipe-dev/live/wsl_run.sh"
