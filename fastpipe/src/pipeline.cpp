@@ -513,6 +513,19 @@ void Pipeline::on_camera(int cam, const CamStatus& st) {
     put_line(buf);
 }
 
+// About a second of a network camera's video is in a file: one event line names it.
+void Pipeline::on_video(int cam, const VideoPiece& p) {
+    std::string path;
+    for (char ch : p.path) {
+        if (ch == '"' || ch == '\\') path += '\\';
+        path += ch;
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof(buf), "{\"event\":\"video\",\"cam\":%d,\"file\":\"%.400s\",\"seq\":%lld,\"n\":%d,\"key\":%d,"
+                  "\"bytes\":%zu}\n", cam, path.c_str(), (long long)p.first_seq, p.n, p.key ? 1 : 0, p.bytes);
+    put_line(buf);
+}
+
 // A live camera's frames have another size or rate than its ring was set up for. Called on that camera's decode
 // thread before the frame is queued. The size changes only once no frame of the old size is queued or in a tick, so
 // nothing on the GPU still reads the old zone mask; until then the camera's frames are dropped (a few ticks).
@@ -548,6 +561,7 @@ void Pipeline::run_live(int n) {
         if (at != std::string::npos) path.replace(at, 3, std::to_string(i));
         cam->src.id = i;
         cam->src.dec = std::make_unique<VideoDecoder>(path, DecodePool::hw_device(i), cfg_.live_w, cfg_.live_h, cfg_.live_fps);
+        if (!cfg_.live_video.empty()) cam->src.dec->video_out(cfg_.live_video, i);
         const int slots = (int)std::ceil(cfg_.buffer_s * cfg_.analyze_fps) + cfg_.fifo_inflight + 2;
         cam->src.ring.alloc(cfg_.live_w, cfg_.live_h, slots, true, true);
         cam->ratio = std::min(1.0, cfg_.analyze_fps / cfg_.live_fps);
@@ -581,6 +595,7 @@ void Pipeline::run_live(int n) {
     //   E <cam> <track> <label>                              store this track's face as gallery row <label>
     //   C <cam> <url>                                        read this camera from a network address (rtsp://...)
     //   C <cam> -                                            back to the camera's pipe
+    //   V <cam> <0|1>                                        that camera's video pieces off or on (--live-video)
     //   Q                                                    stop
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -608,6 +623,10 @@ void Pipeline::run_live(int n) {
             std::string url;
             is >> cam >> url;
             if (is && cam >= 0 && cam < n) cams_[cam]->src.dec->set_url(url == "-" ? std::string() : url);
+        } else if (cmd == "V") {                    // video relay of a network camera on (1) or off (0)
+            int cam = -1, on = 0;
+            is >> cam >> on;
+            if (is && cam >= 0 && cam < n) cams_[cam]->src.dec->set_relay(on != 0);
         } else if (cmd == "E") {
             int cam = -1, label = -1;
             unsigned tid = 0;

@@ -10,10 +10,15 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
   GET /ws          WebSocket
       text   {"op":"start","cams":N,"zoom":0.5} | {"op":"start","sources":[null,"rtsp://...",{"url":"rtsp://...","id":"gate"}]}
              {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach an IP camera while running
-             {"op":"zones","cam":i,"zones":[{"id":1,"pts":[[x,y],...]}]}
+             {"op":"zones","cam":i,"zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}
              {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
+             {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of an IP camera
       binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B), for cameras with no address
-      back   fastpipe's result and event lines, unchanged, plus {"event":"log"|"stopped"|"error",...}
+      back   fastpipe's result and event lines, unchanged (never its "video" lines), plus
+             {"event":"log"|"stopped"|"error"|"video"|"session"|"zones_set"|"name",...}
+             binary: about a second of a subscribed camera's video, the file fastpipe wrote ("FPV1" ...), unchanged
+             A message that cannot be carried out is answered with {"event":"error","message":...}; the
+             connection stays.
   GET /presence    who is in each camera and zone, one record per second (presence.py has the rules):
                    [{"CamID":"0","ZoneID":"1","Time_stamp":"2026-12-03T10:15:42Z","Users":["Asha"],"Unknown":2},...]
                    ?since=<unix seconds> for every second from then on (default: the newest finished second),
@@ -22,22 +27,38 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
   GET /readyz      readiness: 200 when a session can run (binary, engines, thresholds, GPU, running session), else 503.
                    The JSON body lists every check. The rules are above readiness() below.
 
+Who gets a session's output:
+  Without FP_CAMERAS, a session belongs to the WebSocket that sent start and ends with it. Nobody else sees it.
+  With FP_CAMERAS=<file> the bridge runs one standing session by itself, from that file:
+      [{"url":"rtsp://...","id":"gate","zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}, ...]   (id, zones optional)
+  fastpipe is started again whenever it exits (run_standing has the timing). Every WebSocket is a viewer: it gets one
+  "session" event that describes the session, then every result and event. A viewer may send zones, enroll and video;
+  start, stop and camera are refused. Viewers come and go without touching the session.
+
 Environment: FP_PORT, FP_HOST (address to listen on, default loopback), FP_BIN, FP_ENGINES, FP_REC, FP_CLIPS, FP_PIPES,
-FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64), FP_START_GRACE_S, FP_STALL_S, FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S.
+FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64), FP_START_GRACE_S, FP_STALL_S,
+FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S,
+FP_CAMERAS (the camera list of the standing session), FP_RESTART_OK_S (see run_standing, default 60),
+FP_WATCH_STDIN (set: stop when the bridge's own input closes; wsl_run.sh sets it).
 The bridge has no login: whoever can reach the port can run the pipeline and read the probes.
+A camera address can carry a password: it goes to fastpipe and nowhere else, not to the log and not to a client.
 """
 import base64
 import hashlib
 import json
+import math
 import os
 import queue
 import re
+import socket
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from presence import Presence
@@ -50,7 +71,7 @@ ENGINES = os.environ.get("FP_ENGINES", "/root/fastpipe/engines")
 DET = "det_r384_fp16.plan"                                      # detector engine
 REC = os.environ.get("FP_REC", "rec_edgeface_s_fp16.plan")      # recogniser engine; its .thr file sets the match threshold
 CLIPS = os.environ.get("FP_CLIPS", "/mnt/e/bench")
-PIPES = os.environ.get("FP_PIPES", "/tmp/fplive")               # folder for the camera pipes
+PIPES = os.path.abspath(os.environ.get("FP_PIPES", "/tmp/fplive"))      # folder for the camera pipes and video pieces
 MAX_CAMS = max(1, min(64, int(os.environ.get("FP_MAX_CAMS", "16"))))   # camera slots one session may ask for
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # readiness (GET /readyz); the rules are above readiness()
@@ -61,12 +82,32 @@ GPU_CACHE_S = float(os.environ.get("FP_GPU_CACHE_S", "10"))         # one nvidia
 GPU_TIMEOUT_S = float(os.environ.get("FP_GPU_TIMEOUT_S", "5"))      # nvidia-smi slower than this counts as no GPU
 SELFCHECK = os.environ.get("FP_SELFCHECK", "0") not in ("", "0")    # load the engines once when the bridge starts
 SELFCHECK_TIMEOUT_S = float(os.environ.get("FP_SELFCHECK_TIMEOUT_S", "120"))
+CAMERAS_FILE = os.environ.get("FP_CAMERAS", "")                     # the camera list of the standing session
+STANDING = bool(CAMERAS_FILE)                                       # the bridge runs the session; clients only view it
+RESTART_S = (2, 4, 8, 16, 30)                                       # standing session: waits before fastpipe is started
+RESTART_OK_S = float(os.environ.get("FP_RESTART_OK_S", "60"))       # again; the rules are above run_standing()
+LABELS = 300                                                        # enroll stores a face under label 0 to LABELS - 1
+VIDEO_MAX = 16 << 20                                                # a video piece of this size or more is not sent
+# A client with this many messages waiting, or this many bytes, is too slow and is closed. The count is 10 seconds
+# of results from every camera slot the bridge allows, at 30 a second, and never less than 2000.
+SENDQ_MSGS = max(2000, 300 * MAX_CAMS)
+SENDQ_BYTES = 64 << 20
 T_BOOT = time.monotonic()
 presence = Presence()       # per-second summary of the current session's results, for GET /presence
+# Guards what clients are told and what they set: the list of clients, and each session's cameras, zones, names and
+# video subscriptions together with the control lines that follow from them (so those reach fastpipe in the order of
+# the changes). Held for bookkeeping only, never while something is written to a client or to fastpipe.
+hub = threading.RLock()
+clients = set()             # every connected WebSocket client
 
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+def no_address(text):
+    """`text` with every camera address in it blanked. fastpipe and the libraries under it may name one in an error."""
+    return re.sub(r"rtsps?://[^\s\"'<>]+", "rtsp://(address hidden)", text)
 
 
 def camera_url(u):
@@ -101,15 +142,21 @@ def fastpipe_args(pipes, cams, zoom):
             "--recheck-s", "1",
             # close-up cameras: shrink the picture for the detector (it misses faces that fill the frame)
             "--det-zoom", f"{zoom:.2f}",
+            # where the video pieces of network cameras go (off until a client asks for a camera's video)
+            "--live-video", pipes,
             "--out", f"{pipes}/out", "--tag", "live"]
 
 
 class Session:
-    """One running fastpipe process and its camera pipes. Only one exists at a time (one GPU)."""
+    """One run of fastpipe and its camera pipes. Only one exists at a time (one GPU). It belongs to the client that
+    started it, or to nobody: that is the standing session (FP_CAMERAS), which every client watches and which gets a
+    new Session each time fastpipe is started again."""
 
-    def __init__(self, cams, send, zoom=1.0, sources=None):
+    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None):
         self.cams = cams
-        self.send = send            # send(text) to the browser
+        self.owner = owner          # the Client that started it and gets its output; None: every client gets it
+        self.zoom = zoom
+        self.sources = sources
         # per camera slot: its network address (None = frames are pushed over the WebSocket), the id to report it
         # under, and the last state fastpipe reported for a network camera
         self.urls = [None] * cams
@@ -120,81 +167,153 @@ class Session:
             if s:
                 self.urls[i] = s["url"]
                 self.ids[i] = s["id"] or str(i)
-        presence.reset()            # a new session: its seconds start empty
-        for i, cid in enumerate(self.ids):
-            presence.set_camera(i, cid)
-        self.alive = True
+        # what clients set. A run of the standing session takes the zones and the video subscriptions over from the
+        # run before it (`prev`); the names go, because fastpipe has forgotten the faces they were given to.
+        self.zones = prev.zones if prev else {}     # camera slot -> its zones as last set (zone_defs)
+        self.video = prev.video if prev else {}     # camera slot -> the clients that take its video
+        self.names = {}                             # label -> the name given with an enroll that succeeded
+        self.enrolling = {}                         # (cam, track, label) -> name: fastpipe has not answered yet
+        self.restarts = prev.restarts + 1 if prev else 0
+        self.t_next = None          # standing session: fastpipe is down until then (monotonic), because of `why`
+        self.why = ""
+        if prev is None:
+            presence.reset()        # a new session: its seconds start empty
+            for i, cid in enumerate(self.ids):
+                presence.set_camera(i, cid)
+        self.alive = False          # fastpipe runs and was not told to stop
+        self.quit = False           # stop() was called
         self.ready = False
+        self.proc = None
+        self.done = threading.Event()       # fastpipe has exited and its last line has been dealt with
+        self.ctl = queue.Queue()            # control lines on their way to fastpipe
+        self.bad_pieces = 0
         # for GET /readyz (monotonic seconds)
         self.t_start = time.monotonic()
         self.t_in = 0.0             # last frame handed to fastpipe
         self.t_wait = None          # first frame of the current run of input that no result has followed yet
+        self.t_first = None         # first result line from fastpipe
         self.t_out = None           # last result line from fastpipe
         self.frames_in = 0
         self.results_out = 0
         self.queues = [queue.Queue() for _ in range(cams)]
-        os.makedirs(PIPES, exist_ok=True)
         self.paths = []
-        for i in range(cams):
+
+    def launch(self):
+        """Make the camera pipes and start fastpipe. OSError when that cannot be done."""
+        os.makedirs(PIPES, exist_ok=True)
+        for name in os.listdir(PIPES):          # video pieces that a run which crashed left behind
+            if re.fullmatch(r"cam\d+\.\d+\.fpv(\.tmp)?", name):
+                try:
+                    os.unlink(f"{PIPES}/{name}")
+                except OSError:
+                    pass
+        for i in range(self.cams):
             p = f"{PIPES}/cam{i}.h264"
             if os.path.exists(p):
                 os.unlink(p)
             os.mkfifo(p)
             self.paths.append(p)
-        args = fastpipe_args(PIPES, cams, zoom)
+        args = fastpipe_args(PIPES, self.cams, self.zoom)
         log("starting", " ".join(args))
+        self.t_start = time.monotonic()
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      cwd=os.path.dirname(os.path.dirname(FASTPIPE)))
-        self.stdin_lock = threading.Lock()
+        self.alive = True
         threading.Thread(target=self._stdout, daemon=True).start()
         threading.Thread(target=self._stderr, daemon=True).start()
+        threading.Thread(target=self._control, daemon=True).start()
+
+    def send(self, text):
+        """One text message to whoever watches this session: the client that owns it, or every client."""
+        with hub:
+            for c in (self.owner,) if self.owner else clients:
+                c.send(text)
 
     def _stdout(self):
-        for raw in self.proc.stdout:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line:
-                continue
+        try:
+            for raw in self.proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    self._line(line)
+        except Exception as e:      # a reader that stops leaves fastpipe stuck on its output: end the run instead
+            log("reading fastpipe's output failed:", type(e).__name__, no_address(str(e)))
+            self.proc.kill()
+        code = self.proc.wait()
+        log("fastpipe exited", code)
+        with hub:
+            was_alive, self.alive = self.alive, False
+        self.ctl.put(None)
+        if was_alive and self.owner:        # the standing session's viewers are told by run_standing
+            self.send(json.dumps({"event": "stopped", "code": code}))
+        self.done.set()
+
+    def _line(self, line):
+        """One line of fastpipe's output."""
+        if line.startswith('{"cam"'):       # a result line: the pipeline is answering
+            now = time.monotonic()
+            if self.t_first is None:
+                self.t_first = now
+            self.t_out = now
+            self.results_out += 1
+            self.t_wait = None
+            presence.feed(line, time.time())
+            return self.send(line)
+        if line.startswith('{"event":"video"'):
+            return self._video_piece(line)      # never passed on: the line holds a path on this machine
+        if "rtsp" in line:
+            line = no_address(line)
+        note = name = None
+        # In one step with the send: a client that connects just now learns of this line from its session event or
+        # from the line itself, never from neither.
+        with hub:
             if not self.ready and line.startswith('{"event":"ready"'):
                 # fastpipe has opened its ends of the pipes: connect ours, then tell the browser to start sending
                 for i in range(self.cams):
                     threading.Thread(target=self._writer, args=(i,), daemon=True).start()
                 self.ready = True
-                for i, u in enumerate(self.urls):       # the network cameras this session was started with
-                    if u:
-                        self.control(f"C {i} {u}")
+                self._apply()
             elif line.startswith('{"event":"camera"'):
-                self._camera_event(line)
-            elif line.startswith('{"cam"'):     # a result line: the pipeline is answering
-                self.t_out = time.monotonic()
-                self.results_out += 1
-                self.t_wait = None
-                presence.feed(line, time.time())
+                note = self._camera_event(line)
+            elif line.startswith('{"event":"enroll'):
+                name = self._enrolled(line)
             self.send(line)
-        code = self.proc.wait()
-        log("fastpipe exited", code)
-        if self.alive:
-            self.alive = False
-            self.send(json.dumps({"event": "stopped", "code": code}))
+            if name and not self.owner:     # every viewer shows the same name
+                self.send(name)
+        if note:
+            log(note)
+
+    def _apply(self):
+        """fastpipe is ready: give it what this session has by now. The network cameras, then the zones, then the
+        video relays that have a subscriber. The caller holds hub."""
+        for i, u in enumerate(self.urls):
+            if u:
+                self.control(f"C {i} {u}")
+        for cam, zones in sorted(self.zones.items()):
+            if zones:
+                self.control(zones_line({"cam": cam, "zones": zones}))
+        for cam, subs in sorted(self.video.items()):
+            if subs:
+                self.control(f"V {cam} 1")
 
     def _stderr(self):
         for raw in self.proc.stderr:
-            line = raw.decode("utf-8", "replace").rstrip()
+            line = no_address(raw.decode("utf-8", "replace").rstrip())
             if line:
                 log("[fastpipe]", line)
                 self.send(json.dumps({"event": "log", "line": line[:300]}))
 
     def _camera_event(self, line):
-        """fastpipe says a network camera is connecting, online or offline."""
+        """fastpipe says a network camera is connecting, online or offline. Returns a line for the log."""
         try:
             m = json.loads(line)
             i = int(m["cam"])
         except (ValueError, KeyError, TypeError):
-            return
+            return None
         if not 0 <= i < self.cams:
-            return
+            return None
         self.net[i] = {k: m.get(k) for k in ("state", "w", "h", "fps", "codec", "detail")}
         self._net_clock()
-        log(f"camera {i} {m.get('state')} {m.get('detail') or ''}".rstrip())
+        return f"camera {i} {m.get('state')} {m.get('detail') or ''}".rstrip()
 
     def _net_clock(self):
         online = any(c and c["state"] == "online" for c in self.net)
@@ -203,19 +322,110 @@ class Session:
         elif self.t_net is None:
             self.t_net = time.monotonic()
 
+    def _enrolled(self, line):
+        """fastpipe stored a face, or gave up on it. The name that came with the request counts from now on, or is
+        dropped. Returns the name event for the viewers, if there is a name. The caller holds hub."""
+        try:
+            m = json.loads(line)
+            key = (int(m["cam"]), int(m["track"]), int(m["label"]))
+        except (ValueError, KeyError, TypeError):
+            return None
+        name = self.enrolling.pop(key, None)
+        if not name or m.get("event") != "enrolled":
+            return None
+        self.names[key[2]] = name
+        presence.set_name(key[2], name)     # the name GET /presence reports for this person
+        return json.dumps({"event": "name", "label": key[2], "name": name})
+
+    def _video_piece(self, line):
+        """fastpipe wrote about a second of a camera's video to a file. Its bytes go to the clients that take that
+        camera's video, unchanged, as one binary message each, and the file is deleted. Only a plain file whose real
+        path is inside PIPES is read or deleted."""
+        try:
+            m = json.loads(line)
+            cam, path = m["cam"], m["file"]
+            if type(cam) is not int or not isinstance(path, str):
+                raise ValueError("not a video line")
+            real, root = os.path.realpath(path), os.path.realpath(PIPES)
+            if real == root or os.path.commonpath([real, root]) != root:
+                raise ValueError("the file is outside the pipes folder")
+            with hub:
+                wanted = bool(self.video.get(cam))
+            data = None
+            # opened without waiting, so that a name which turns out to be a pipe cannot hold the reader up
+            with os.fdopen(os.open(real, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("not a plain file")
+                if wanted and st.st_size < VIDEO_MAX:
+                    data = f.read(VIDEO_MAX)
+            os.unlink(real)
+            if st.st_size >= VIDEO_MAX:
+                raise ValueError(f"{st.st_size} bytes is too large to send")
+        except FileNotFoundError:
+            return                  # fastpipe removes a piece that nobody took for a few seconds
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            self.bad_pieces += 1
+            if self.bad_pieces <= 5:
+                log("video piece ignored:", e)
+            return
+        if data is not None and len(data) < VIDEO_MAX:
+            with hub:       # so that no piece is queued for a client after the answer that ended its subscription
+                for c in self.video.get(cam, ()):
+                    c.send_binary(data)
+
     def camera(self, i, url, cam_id=None):
-        """Attach a network camera to slot i, or detach it (url None): the slot takes pushed frames again."""
+        """Attach a network camera to slot i, or detach it (url None): the slot takes pushed frames again. Either way
+        the slot's video subscriptions end, because the camera they were for is gone."""
         if not 0 <= i < self.cams:
             raise ValueError(f"this session has camera slots 0 to {self.cams - 1}")
-        self.urls[i] = url
-        if cam_id:
-            self.ids[i] = cam_id
-            presence.set_camera(i, cam_id)
-        if url is None:
-            self.net[i] = None
-            self._net_clock()
-        if self.ready:          # before that, the ready handler sends every address
-            self.control(f"C {i} {url or '-'}")
+        with hub:
+            self.urls[i] = url
+            if cam_id:
+                self.ids[i] = cam_id
+                presence.set_camera(i, cam_id)
+            if url is None:
+                self.net[i] = None
+                self._net_clock()
+            gone = self.video.pop(i, ())
+            if self.ready:          # before that, the ready handler sends every address
+                if gone:
+                    self.control(f"V {i} 0")
+                self.control(f"C {i} {url or '-'}")
+            for c in gone:
+                c.send(json.dumps({"event": "video", "cam": i, "state": "off",
+                                   "detail": "the camera in this slot was changed"}))
+
+    def set_zones(self, cam, zones):
+        """Replace the zones of camera slot `cam` with these (from zone_defs). The viewers of the standing session
+        are sent the definition, so every page can draw the same zones. The caller holds hub."""
+        self.zones[cam] = zones
+        presence.set_zones(cam, zones)
+        if self.ready:              # before that, the ready handler sends them
+            self.control(zones_line({"cam": cam, "zones": zones}))
+        if not self.owner:
+            self.send(json.dumps({"event": "zones_set", "cam": cam, "zones": zones}))
+
+    def enroll(self, cam, track, label, name):
+        """Ask fastpipe to store the face of a track under `label`. The name is kept until fastpipe answers: it
+        counts only if the face was stored (_enrolled). The caller holds hub."""
+        if name:
+            self.enrolling[(cam, track, label)] = name
+            while len(self.enrolling) > 256:        # requests fastpipe never answered
+                del self.enrolling[next(iter(self.enrolling))]
+        self.control(f"E {cam} {track} {label}")
+
+    def set_video(self, client, cam, on):
+        """Add a client to those that take the video of camera slot `cam`, or take it out. fastpipe relays a camera's
+        video while somebody takes it. The caller holds hub."""
+        subs = self.video.setdefault(cam, set())
+        had = bool(subs)
+        if on:
+            subs.add(client)
+        else:
+            subs.discard(client)
+        if bool(subs) != had and self.ready:        # before that, the ready handler turns the relays on
+            self.control(f"V {cam} {1 if subs else 0}")
 
     def _writer(self, i):
         try:
@@ -240,24 +450,46 @@ class Session:
             self.queues[cam].put((seq, data))
 
     def control(self, line):
-        if not self.alive:
-            return
+        """Queue one control line for fastpipe. Never waits."""
+        if self.alive:
+            self.ctl.put((line + "\n").encode())
+
+    def _control(self):
+        """Writes the queued control lines to fastpipe. On a thread of its own: a write waits when fastpipe is busy,
+        and neither the thread that reads fastpipe's output nor anyone holding hub may wait with it."""
         try:
-            with self.stdin_lock:
-                self.proc.stdin.write((line + "\n").encode())
+            while True:
+                item = self.ctl.get()
+                if item is None:            # stop() or the end of fastpipe
+                    break
+                if isinstance(item, threading.Event):
+                    item.set()              # settle() waits for this
+                    continue
+                self.proc.stdin.write(item)
                 self.proc.stdin.flush()
         except (OSError, ValueError):
             pass
-
-    def stop(self):
-        if not self.alive:
-            return
-        self.control("Q")
-        self.alive = False
         try:
             self.proc.stdin.close()
         except (OSError, ValueError):
             pass
+
+    def settle(self):
+        """Wait, 10 s at most, until the control lines queued so far are written. A client's next command is read
+        only after this, so no client can queue lines faster than fastpipe takes them."""
+        mark = threading.Event()
+        self.ctl.put(mark)
+        t0 = time.monotonic()
+        while self.alive and not mark.wait(0.2) and time.monotonic() - t0 < 10:
+            pass
+
+    def stop(self):
+        self.quit = True
+        if not self.alive:
+            return
+        self.control("Q")
+        self.alive = False
+        self.ctl.put(None)          # fastpipe's input is closed once the Q is written
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -269,14 +501,112 @@ session = None
 session_lock = threading.Lock()
 
 
-def stop_session(reason=None):
+def current():
+    with session_lock:
+        return session
+
+
+def stop_session(reason=None, new=None, by=None):
+    """Stop the session, and put `new` in its place if one is given. The client that owned it is told `reason`,
+    unless it is `by`, the client that asked for this."""
     global session
     with session_lock:
-        s, session = session, None
+        s, session = session, new
     if s:
-        if reason and s.alive:      # tell the page that owned it why its boxes stop
+        if reason and s.alive and s.owner is not by:    # tell the page that owned it why its boxes stop
             s.send(json.dumps({"event": "stopped", "code": 0, "reason": reason}))
         s.stop()
+
+
+def session_event(s):
+    """The standing session as a viewer needs to know it: sent when the viewer connects, and to every viewer when
+    fastpipe has stopped. No camera addresses. The caller holds hub."""
+    idle = {"state": "connecting" if s.alive else "offline", "w": 0, "h": 0, "fps": 0, "codec": "",
+            "detail": "" if s.alive else "the pipeline is not running"}
+    return json.dumps({"event": "session", "standing": True, "ready": s.alive and s.ready, "cams": s.cams,
+                       "cameras": [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or idle)) for i in range(s.cams)],
+                       "zones": {str(cam): z for cam, z in sorted(s.zones.items()) if z},
+                       "names": {str(label): name for label, name in sorted(s.names.items())}})
+
+
+def load_cameras(path):
+    """The camera list of FP_CAMERAS, checked: [{"url": ..., "id": ... or None, "zones": [...]}, ...]. A list that
+    cannot be used ends the bridge with a message that says which entry and why, and never shows an address."""
+    try:
+        with open(path, "rb") as f:
+            cams = json.loads(f.read().decode("utf-8"))
+    except OSError as e:
+        raise SystemExit(f"FP_CAMERAS: cannot read {path}: {e.strerror}")
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"FP_CAMERAS: {path} is not JSON (line {e.lineno}, column {e.colno}: {e.msg})")
+    except (ValueError, RecursionError):
+        raise SystemExit(f"FP_CAMERAS: {path} is not JSON in UTF-8")
+    if not isinstance(cams, list) or not 1 <= len(cams) <= MAX_CAMS:
+        raise SystemExit(f"FP_CAMERAS: {path} must hold a list of 1 to {MAX_CAMS} cameras (FP_MAX_CAMS sets the limit)")
+    out, ids = [], set()
+    for i, c in enumerate(cams):
+        try:
+            if not isinstance(c, dict) or not isinstance(c.get("url"), str):
+                raise ValueError('an entry looks like {"url": "rtsp://...", "id": "gate", "zones": [...]}')
+            src = camera_source({"url": c["url"], "id": c.get("id")})
+            src["zones"] = zone_defs(c["zones"]) if c.get("zones") is not None else []
+            if (src["id"] or str(i)) in ids:
+                raise ValueError(f"the id {src['id'] or str(i)!r} is used by another camera (a camera with no id "
+                                 "has its place in the list as id)")
+        except ValueError as e:
+            raise SystemExit(f"FP_CAMERAS: camera {i}: {e}")
+        ids.add(src["id"] or str(i))
+        out.append(src)
+    return out
+
+
+# The standing session (FP_CAMERAS). The bridge starts fastpipe by itself, after the start-up self-check when that is
+# on, and starts it again whenever it exits:
+#   - after 2 seconds the first time, then 4, 8, 16, and every 30 seconds from then on;
+#   - once a run has returned results for FP_RESTART_OK_S seconds (60), the next wait is 2 seconds again.
+# A run that cannot be started at all counts like one that exited. What carries over to the next run: the cameras,
+# the zones as last set (by the file or by a client) and the video subscriptions. What does not: the stored faces,
+# so their names are cleared, and frame numbers and track ids, which start again.
+# The viewers get {"event":"stopped","code":<exit code or null>,"restart_s":<wait>,"reason":<text>} and then a new
+# "session" event (ready false, no names). When fastpipe is up again its own ready, camera and zones events follow.
+def run_standing():
+    global session
+    if SELFCHECK:           # one fastpipe at a time on the GPU: let the start-up self-check finish
+        selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
+    step = 0
+    while True:
+        s = current()
+        if s is None or s.quit:         # the bridge is shutting down
+            return
+        code = None
+        try:
+            s.launch()
+        except OSError as e:
+            why = f"fastpipe could not be started ({e.strerror or e})"
+        else:
+            s.done.wait()
+            if s.quit:
+                return
+            code = s.proc.returncode
+            why = f"fastpipe exited with code {code}"
+            if s.t_first is not None and s.t_out - s.t_first >= RESTART_OK_S:
+                step = 0                # that run worked: the next wait is the short one again
+        wait = RESTART_S[min(step, len(RESTART_S) - 1)]
+        step += 1
+        with hub:
+            for label in s.names:
+                presence.set_name(label, None)
+            nxt = Session(s.cams, None, s.zoom, s.sources, prev=s)
+            nxt.t_next, nxt.why = time.monotonic() + wait, why
+            with session_lock:
+                if session is not s:
+                    return
+                session = nxt
+            nxt.send(json.dumps({"event": "stopped", "code": code, "restart_s": wait,
+                                 "reason": f"The pipeline stopped ({why}). It is started again in {wait} s."}))
+            nxt.send(session_event(nxt))
+        log(f"{why}; starting it again in {wait} s (restart {nxt.restarts})")
+        time.sleep(wait)
 
 
 # ------------------------------------------------------------------------------------------------------ health probes
@@ -489,18 +819,27 @@ def check_thresholds(path):
 
 
 def check_session(now):
-    with session_lock:
-        s = session
+    s = current()
     if s is None:
         return {"ok": True, "state": "idle", "detail": "no session"}
     r = {"ok": True, "state": "running", "detail": "", "cams": s.cams, "age_s": round(now - s.t_start, 1),
          "frames_in": s.frames_in, "results_out": s.results_out,
          "last_result_age_s": None if s.t_out is None else round(now - s.t_out, 1), "unanswered_s": 0.0}
+    if not s.owner:
+        r.update(standing=True, restarts=s.restarts)
     # network cameras, without their addresses (those may carry passwords). An offline camera does not fail the probe:
     # restarting the service would not bring a camera back.
     r["cameras"] = [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or {"state": "connecting"}))
                     for i, u in enumerate(s.urls) if u]
-    code = s.proc.poll()
+    proc, t_next = s.proc, s.t_next
+    if proc is None:        # the standing session while fastpipe is not running
+        if t_next is None:
+            r.update(state="starting", detail="fastpipe has not been started yet")
+        else:
+            r.update(ok=False, state="restarting",
+                     detail=f"{s.why}; it is started again in {max(0.0, t_next - now):.0f} s")
+        return r
+    code = proc.poll()
     t_wait = s.t_wait
     if code is not None:
         r.update(ok=False, state="exited", exit_code=code, detail=f"fastpipe exited with code {code}")
@@ -546,6 +885,10 @@ def check_session(now):
 #                             Also: a network camera is online and no result came back for FP_STALL_S seconds.
 #                   exited    fastpipe ended on its own while the session was open: fails until that session is
 #                             closed (the page sends stop or start, or disconnects).
+#                   The standing session (FP_CAMERAS) is never idle. It adds "standing": true and "restarts": how
+#                   often fastpipe has ended and been set to start again, and has one more state:
+#                   restarting  fastpipe ended, or could not be started, and the wait before the next start runs:
+#                             fails. `detail` says why and how long the wait still is.
 # The file checks are read from disk on every request. Only the GPU answer is cached.
 def readiness():
     now = time.monotonic()
@@ -629,10 +972,106 @@ class WS:
     def send_text(self, s):
         self._send(1, s.encode())
 
+    def send_binary(self, data):
+        self._send(2, data)
+
+
+class Client:
+    """One WebSocket client. What is sent to it waits in a queue of its own and goes out on a thread of its own, so a
+    client that reads slowly holds up nobody: not the other clients, not the thread that reads fastpipe. A client
+    whose queue is full (SENDQ_MSGS messages or SENDQ_BYTES bytes) is closed."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.cv = threading.Condition()
+        self.q = deque()            # (binary, payload)
+        self.bytes = 0
+        self.closed = False
+        self.slow = False           # closed because its queue was full
+        threading.Thread(target=self._writer, daemon=True).start()
+
+    def send(self, text):
+        self._put(False, text)
+
+    def send_binary(self, data):
+        self._put(True, data)
+
+    def _put(self, binary, data):
+        """Queue one message. Never waits."""
+        with self.cv:
+            if self.closed:
+                return
+            if len(self.q) < SENDQ_MSGS and self.bytes + len(data) <= SENDQ_BYTES:
+                self.q.append((binary, data))
+                self.bytes += len(data)
+                self.cv.notify()
+                return
+            self.slow = True
+        self.close()
+
+    def _writer(self):
+        while True:
+            with self.cv:
+                while not self.q and not self.closed:
+                    self.cv.wait()
+                if self.closed:
+                    return
+                binary, data = self.q.popleft()
+                self.bytes -= len(data)
+            if binary:
+                self.ws.send_binary(data)
+            else:
+                self.ws.send_text(data)
+            if not self.ws.open:        # the connection is gone
+                return self.close()
+
+    def close(self):
+        """Drop what waits and shut the connection, which also ends the handler that reads from it."""
+        with self.cv:
+            self.closed = True
+            self.q.clear()
+            self.bytes = 0
+            self.cv.notify()
+        self.ws.open = False
+        try:
+            self.ws.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
 
 def valid_zones(msg):
     """The zones of a zones command that have at least 3 corners (the others are ignored)."""
     return [z for z in msg.get("zones", []) if len(z.get("pts", [])) >= 3][:255]
+
+
+def zone_defs(zones):
+    """The zones of a zones command, or of a camera in the FP_CAMERAS file, checked and tidied: a list of
+    {"id": 1 to 255, "pts": [[x, y], ...]} with x and y from 0 to 1, each with its "name" if it has one. This is what
+    is kept, shown to clients and turned into the control line. Zones with fewer than 3 corners are left out, as in
+    valid_zones. ValueError when `zones` is not such a list."""
+    bad = ValueError('"zones" is a list of {"id": 1 to 255, "pts": [[x, y], ...], "name": "Door"}: x and y are '
+                     'numbers from 0 to 1, the name is optional')
+    if not isinstance(zones, list):
+        raise bad
+    out = []
+    try:
+        for z in valid_zones({"zones": zones}):
+            if type(z["id"]) is not int or not 1 <= z["id"] <= 255:
+                raise bad
+            d = {"id": z["id"], "pts": []}
+            for x, y in z["pts"][:256]:
+                if type(x) not in (int, float) or type(y) not in (int, float) or not math.isfinite(x + y):
+                    raise bad
+                d["pts"].append([round(min(max(float(x), 0.0), 1.0), 5), round(min(max(float(y), 0.0), 1.0), 5)])
+            name = z.get("name")
+            if name is not None and not isinstance(name, str):
+                raise bad
+            if name and name.strip():
+                d["name"] = name.strip()[:60]
+            out.append(d)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        raise bad from None
+    return out
 
 
 def zones_line(msg):
@@ -645,6 +1084,130 @@ def zones_line(msg):
         for x, y in pts:
             out += [f"{min(max(float(x), 0.0), 1.0):.5f}", f"{min(max(float(y), 0.0), 1.0):.5f}"]
     return " ".join(out)
+
+
+def slot(msg, s):
+    """The camera slot a command names, or ValueError."""
+    cam = msg.get("cam")
+    if type(cam) is not int or not 0 <= cam < s.cams:
+        raise ValueError(f'"cam" is a camera slot of this session, a number from 0 to {s.cams - 1}')
+    return cam
+
+
+def start(client, mine, msg):
+    """A client's start command; `mine` is the session it has. Returns the session it owns afterwards: the new one;
+    `mine` when the command is refused (the client has been told why, and nothing has changed); or None when
+    fastpipe could not be started."""
+    try:
+        sources = msg.get("sources")
+        if sources is not None:
+            if not isinstance(sources, list):
+                raise ValueError('"sources" is a list with one entry per camera')
+            sources = [camera_source(s) for s in sources]
+        cams = len(sources) if sources is not None else int(msg.get("cams", 1))
+        if not 1 <= cams <= MAX_CAMS:
+            raise ValueError(f"one session takes 1 to {MAX_CAMS} cameras, not {cams}")
+        zoom = max(0.2, min(1.0, float(msg.get("zoom", 1.0))))
+    except (ValueError, TypeError, OverflowError) as e:
+        client.send(json.dumps({"event": "error", "message": str(e)}))
+        return mine
+    taken = "Another page started the pipeline, so this one was stopped."
+    stop_session(taken, by=client)  # one fastpipe at a time: the running session ends, whoever started it
+    if SELFCHECK:                   # and the start-up self-check finishes first
+        selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
+    try:
+        new = Session(cams, client, zoom, sources)
+        new.launch()
+    except (OSError, ValueError, TypeError, OverflowError) as e:
+        client.send(json.dumps({"event": "error", "message": str(e)}))
+        return None
+    stop_session(taken, new, by=client)     # stops a session that another page started in the meantime
+    return new
+
+
+def command(client, mine, data):
+    """Carry out one text message of a client. `mine` is the session that client started, or None; returned is what
+    it is after the command. A message that cannot be carried out is answered with an error event (camera and video
+    answer with their own event, state "rejected") and changes nothing."""
+    try:
+        msg = json.loads(data.decode())
+        what = msg.get("op") if isinstance(msg, dict) else None
+        if not isinstance(what, str):
+            raise ValueError
+    except (ValueError, RecursionError):
+        client.send(json.dumps({"event": "error",
+                                "message": 'a command is one JSON object with an "op", like {"op":"stop"}'}))
+        return mine
+    s = None                        # the session this command queued control lines for
+    try:
+        if STANDING and what in ("start", "stop", "camera"):
+            raise ValueError(f'"{what}" is not available: this service runs a fixed list of cameras (FP_CAMERAS). '
+                             'A client can send zones, enroll and video.')
+        if what == "start":
+            return start(client, mine, msg)
+        if what == "stop":          # ends the session this client started, never another client's
+            if mine:
+                with session_lock:
+                    cur = session is mine
+                if cur:
+                    stop_session()
+            client.send(json.dumps({"event": "stopped", "code": 0}))
+            return None
+        if what == "camera":
+            try:
+                if not (mine and mine.alive):
+                    raise ValueError("no session is running: send start first")
+                url, s = msg.get("url"), mine
+                cid = (camera_source({"url": None, "id": msg.get("id")}) or {}).get("id")
+                mine.camera(slot(msg, mine), camera_url(url) if url is not None else None, cid)
+            except ValueError as e:         # the session goes on; only this request failed
+                cam = msg.get("cam")
+                client.send(json.dumps({"event": "camera", "cam": cam if type(cam) is int else None,
+                                        "state": "rejected", "detail": str(e)}))
+        elif what in ("zones", "enroll"):
+            with hub:
+                s = current() if STANDING else mine
+                if s is None or not (s.alive or STANDING):
+                    raise ValueError("no session is running: send start first")
+                cam = slot(msg, s)
+                if what == "zones":         # kept while fastpipe is down, and given to it when it is ready
+                    s.set_zones(cam, zone_defs(msg.get("zones")))
+                else:
+                    track, label, name = msg.get("track"), msg.get("label"), msg.get("name")
+                    if type(track) is not int or not 0 <= track < 1 << 32:
+                        raise ValueError('"track" is the track number of a face, taken from a result')
+                    if type(label) is not int or not 0 <= label < LABELS:
+                        raise ValueError(f'"label" is a number from 0 to {LABELS - 1}')
+                    if name is not None and not isinstance(name, str):
+                        raise ValueError('"name" is text')
+                    if not s.alive:
+                        raise ValueError("the pipeline is not running: it is being started again")
+                    s.enroll(cam, track, label, name.strip()[:60] if name else None)
+        elif what == "video":
+            cam, on = msg.get("cam"), msg.get("on")
+            if type(cam) is not int or type(on) is not bool:
+                raise ValueError('video takes a camera slot and true or false: {"op":"video","cam":0,"on":true}')
+            with hub:
+                s = current() if STANDING else mine
+                why = ""
+                if s is None or not (s.alive or STANDING):
+                    s, why = None, "no session is running"
+                elif not 0 <= cam < s.cams:
+                    why = f"this session has camera slots 0 to {s.cams - 1}"
+                elif on and not s.urls[cam]:
+                    why = "this camera slot takes pushed video; only an IP camera's video can be had"
+                else:
+                    s.set_video(client, cam, on)
+                client.send(json.dumps({"event": "video", "cam": cam, "detail": why,
+                                        "state": "rejected" if why else "on" if on else "off"}))
+        else:
+            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll and video')
+    except ValueError as e:
+        client.send(json.dumps({"event": "error", "message": str(e)}))
+        return mine
+    if s:
+        s.settle()
+    return mine
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -740,7 +1303,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def _ws(self):
-        global session
         key = self.headers.get("Sec-WebSocket-Key")
         if not key or "websocket" not in self.headers.get("Upgrade", "").lower():
             self.send_error(400)
@@ -759,7 +1321,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         ws = WS(self.rfile, self.connection)
+        client = Client(ws)
         log("browser connected")
+        with hub:       # in one step: a viewer's session event comes first, and nothing after it is missed
+            s = current() if STANDING else None
+            if s:
+                client.send(session_event(s))
+            clients.add(client)
         mine = None
         try:
             while True:
@@ -767,67 +1335,33 @@ class Handler(BaseHTTPRequestHandler):
                 if m is None:
                     break
                 op, data = m
-                if op == 2:
+                if op == 2:         # a frame for a slot that does not exist, or with no session, is ignored
                     if mine and mine.alive and len(data) > 8:
                         cam, _key, _r, seq = struct.unpack_from("<BBHI", data)
                         mine.frame(cam, seq, data[8:])
                     continue
-                msg = json.loads(data.decode())
-                what = msg.get("op")
-                if what == "start":
-                    stop_session("Another page started the pipeline, so this one was stopped.")
-                    if SELFCHECK:       # one fastpipe at a time on the GPU: let the start-up self-check finish
-                        selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
-                    try:
-                        sources = msg.get("sources")
-                        if sources is not None:
-                            if not isinstance(sources, list):
-                                raise ValueError('"sources" is a list with one entry per camera')
-                            sources = [camera_source(s) for s in sources]
-                        cams = len(sources) if sources is not None else int(msg.get("cams", 1))
-                        if not 1 <= cams <= MAX_CAMS:
-                            raise ValueError(f"one session takes 1 to {MAX_CAMS} cameras, not {cams}")
-                        zoom = max(0.2, min(1.0, float(msg.get("zoom", 1.0))))
-                        mine = Session(cams, ws.send_text, zoom, sources)
-                    except (OSError, ValueError, TypeError) as e:
-                        mine = None
-                        ws.send_text(json.dumps({"event": "error", "message": str(e)}))
-                        continue
-                    with session_lock:
-                        session = mine
-                elif what == "stop":
-                    stop_session()
-                    mine = None
-                    ws.send_text(json.dumps({"event": "stopped", "code": 0}))
-                elif what == "camera" and mine:
-                    try:
-                        url = msg.get("url")
-                        cid = (camera_source({"url": None, "id": msg.get("id")}) or {}).get("id")
-                        mine.camera(int(msg["cam"]), camera_url(url) if url is not None else None, cid)
-                    except (ValueError, KeyError, TypeError) as e:      # the session goes on; only this request failed
-                        ws.send_text(json.dumps({"event": "camera", "cam": msg.get("cam"), "state": "rejected",
-                                                 "detail": str(e)}))
-                elif what == "zones" and mine:
-                    mine.control(zones_line(msg))
-                    presence.set_zones(int(msg["cam"]), [{"id": int(z["id"])} for z in valid_zones(msg)])
-                elif what == "enroll" and mine:
-                    mine.control(f"E {int(msg['cam'])} {int(msg['track'])} {int(msg['label'])}")
-                    name = msg.get("name")
-                    if isinstance(name, str) and name.strip():      # the name GET /presence reports for this person
-                        presence.set_name(int(msg["label"]), name.strip()[:60])
+                mine = command(client, mine, data)
         except (ConnectionError, OSError, ValueError, KeyError) as e:
             log("browser connection ended:", e)
         finally:
-            ws.open = False
+            client.close()
+            with hub:
+                clients.discard(client)
+                s = current()
+                if s:               # a camera whose video only this client took stops its relay
+                    for cam in [cam for cam, subs in s.video.items() if client in subs]:
+                        s.set_video(client, cam, False)
             if mine:
                 with session_lock:
                     cur = session is mine
                 if cur:
                     stop_session()
-            log("browser disconnected")
+            log("browser disconnected" + (": it did not keep up with its messages" if client.slow else ""))
 
 
 def main():
+    global session
+    cameras = load_cameras(CAMERAS_FILE) if STANDING else None      # a list that cannot be used ends the bridge here
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     log(f"bridge listening on http://{HOST}:{PORT}  (fastpipe: {FASTPIPE})")
@@ -835,6 +1369,16 @@ def main():
         log("the bridge has no login: whoever can reach this port can run the pipeline")
     if SELFCHECK:
         threading.Thread(target=run_selfcheck, daemon=True).start()
+    if cameras:
+        # the standing session exists from here on, so a client always finds one; run_standing starts fastpipe
+        s = Session(len(cameras), None, 1.0, [{"url": c["url"], "id": c["id"]} for c in cameras])
+        for i, c in enumerate(cameras):
+            if c["zones"]:
+                s.zones[i] = c["zones"]
+                presence.set_zones(i, c["zones"])
+        session = s
+        log(f"standing session: {len(cameras)} cameras ({', '.join(s.ids)}) from {CAMERAS_FILE}")
+        threading.Thread(target=run_standing, daemon=True).start()
     if os.environ.get("FP_WATCH_STDIN"):
         # started over ssh: when the connection goes away (stdin closes), stop the pipeline and exit
         def watch():

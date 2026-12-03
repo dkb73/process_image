@@ -1,8 +1,9 @@
 # The face-recognition service on one NVIDIA GPU. Needs the NVIDIA Container Toolkit on the host.
 #
-#   FP_MODELS_DIR=/path/to/onnx docker compose -f fastpipe-deploy/docker-compose.yml up -d --build
+#   FP_MODELS_DIR=/path/to/onnx FP_TENSORRT_DIR=/opt/tensorrt \
+#     docker compose -f fastpipe-deploy/docker-compose.yml up -d --build
 #
-# Not yet run anywhere: see "Tested and not tested" in README.md.
+# `docker compose config` accepts this file; `up` has not been run anywhere: see "Tested and not tested" in README.md.
 # Settings (in the shell or in a .env file beside this file):
 #   FP_MODELS_DIR    folder on the host with det_r384.onnx and the recogniser's ONNX file (required)
 #   FP_TENSORRT_DIR  the host's TensorRT folder, holding lib/libnvinfer.so.10 and bin/trtexec (required; the image
@@ -10,6 +11,10 @@
 #   FP_REC         recogniser engine, default rec_edgeface_s_fp16.plan
 #   FP_PUBLISH     host address and port to publish on, default 127.0.0.1:8765 (this machine only)
 #   FP_SELFCHECK   1 = load the engines once at start-up before reporting ready, default 0
+#   FP_MAX_CAMS    most cameras in one session, default 16, at most 64
+#   FP_CAMERAS_FILE  a JSON camera list on the host. With it the service runs those cameras by itself and clients
+#                    only watch (format: fastpipe-dev/live/API.md). The file holds camera passwords: keep it private,
+#                    readable by uid 10001. Also remove the "#" in front of its volume line below.
 name: fastpipe
 
 services:
@@ -31,6 +36,8 @@ services:
       FP_SELFCHECK: ${FP_SELFCHECK:-0}
       # Most cameras one session may ask for (at most 64).
       FP_MAX_CAMS: ${FP_MAX_CAMS:-16}
+      # The camera list inside the container; empty means clients start their own sessions.
+      FP_CAMERAS: ${FP_CAMERAS_FILE:+/config/cameras.json}
       # compute: CUDA and TensorRT. utility: nvidia-smi. video: NVDEC, which decodes the cameras.
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
     volumes:
@@ -41,6 +48,8 @@ services:
       - engines:/opt/fastpipe/engines
       # Optional test clips for the page (*.mp4):
       # - /path/to/clips:/clips:ro
+      # The camera list (FP_CAMERAS_FILE above):
+      # - ${FP_CAMERAS_FILE}:/config/cameras.json:ro
     deploy:
       resources:
         reservations:

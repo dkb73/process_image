@@ -126,6 +126,7 @@ const COLORS = ['#3b82f6', '#22a565', '#f08c2e', '#a855f7', '#e5484d', '#0fb5ae'
 const $ = (s, r = document) => r.querySelector(s);
 
 let ws = null, state = 'idle';        // idle | starting | running
+let standing = false;                  // the service runs a fixed camera list by itself: this page only watches
 let nextLabel = 0;
 const names = new Map();               // gallery label -> name (lasts until the pipeline is stopped)
 const panels = [];
@@ -138,6 +139,47 @@ function toast(msg, ms = 3500) {
   clearTimeout(toast.h);
   toast.h = setTimeout(() => t.classList.remove('show'), ms);
 }
+// ---------- IP camera video: the service sends it about a second at a time, as the camera encoded it
+// first NAL unit of an Annex B frame for which want(type) is true
+function findNal(au, hevc, want) {
+  for (let i = 0; i + 4 < au.length; i++) {
+    if (au[i] || au[i + 1] || au[i + 2] !== 1) continue;
+    const t = hevc ? (au[i + 3] >> 1) & 63 : au[i + 3] & 31;
+    if (want(t)) {
+      let j = i + 3;
+      while (j + 2 < au.length && !(au[j] === 0 && au[j + 1] === 0 && (au[j + 2] === 1 || au[j + 2] === 0))) j++;
+      return au.subarray(i + 3, j + 2 < au.length ? j : au.length);
+    }
+    if (hevc ? t < 32 : (t >= 1 && t <= 5)) return null;      // picture data: no parameter sets after this
+    i += 2;
+  }
+  return null;
+}
+// the codec name a video decoder wants, read from the frame's sequence parameter set
+function codecOf(codec, au) {
+  if (codec === 1) {
+    const sps = findNal(au, false, (t) => t === 7);
+    return 'avc1.' + (sps && sps.length > 3 ? [sps[1], sps[2], sps[3]].map((b) => b.toString(16).padStart(2, '0')).join('') : '64001f');
+  }
+  const sps = findNal(au, true, (t) => t === 33);
+  if (!sps) return 'hev1.1.6.L153.B0';
+  const r = [];
+  for (let i = 2, z = 0; i < sps.length && r.length < 13; i++) {       // without the 00 00 03 escape bytes
+    const b = sps[i];
+    if (z >= 2 && b === 3) { z = 0; continue; }
+    z = b === 0 ? z + 1 : 0;
+    r.push(b);
+  }
+  if (r.length < 13) return 'hev1.1.6.L153.B0';
+  const flags = ((r[2] << 24) | (r[3] << 16) | (r[4] << 8) | r[5]) >>> 0;
+  let compat = 0;
+  for (let i = 0; i < 32; i++) if (flags & (1 << i)) compat |= 1 << (31 - i);
+  const cons = r.slice(6, 12);
+  while (cons.length && cons[cons.length - 1] === 0) cons.pop();
+  return `hev1.${['', 'A', 'B', 'C'][r[1] >> 6]}${r[1] & 31}.${(compat >>> 0).toString(16).toUpperCase()}.${(r[1] >> 5) & 1 ? 'H' : 'L'}${r[12]}`
+    + cons.map((b) => '.' + b.toString(16).toUpperCase()).join('');
+}
+
 function setStatus(text, cls = '') { const s = $('#status'); s.textContent = text; s.className = 'pill ' + cls; }
 
 class Panel {
@@ -148,6 +190,17 @@ class Panel {
     this.net = false;                  // running on an IP camera: boxes only, no picture
     this.camW = W; this.camH = H;      // frame size the boxes are in (an IP camera reports its own)
     this.camInfo = null;               // last camera event of an IP camera
+    this.fixed = false;                // a camera of the service's own list (the page did not choose it)
+    this.vdec = null;                  // decoder of an IP camera's video
+    this.vcodec = '';
+    this.vstarted = false;             // the decoder has had its first key frame
+    this.vchunks = [];                 // frames of an IP camera's video waiting for the decoder (a few are decoded ahead)
+    this.vq = [];                      // decoded frames waiting for their turn; timestamp = frame number
+    this.vfps = 30;                    // frames a second the camera really delivers (measured between messages)
+    this.vt0 = 0; this.vn = 0;         // arrival time and frame count of the last message
+    this.vnext = 0;                    // when the next frame is due on screen
+    this.vlast = -1e9;                 // when the decoder last gave a frame
+    this.verr = 0; this.vfail = false; this.vneg = 0; this.vseq = -1;
     this.zones = [];
     try { this.zones = JSON.parse(localStorage.getItem('fpzones:' + i) || '[]'); } catch (e) { this.zones = []; }
     this.frames = [];                  // sent frames waiting for their result: {seq, bmp, t}
@@ -202,6 +255,7 @@ class Panel {
 
   // ---------- sources
   fillSources() {
+    if (this.fixed) return;            // a camera of the service's own list: there is nothing to pick
     const cur = this.sel.value;
     this.sel.innerHTML = '';
     const add = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; this.sel.appendChild(o); };
@@ -321,10 +375,11 @@ class Panel {
     this.frames.forEach((f) => f.bmp.close());
     this.frames = []; this.results.clear();
     this.shown = null;
-    if (this.rtsp) {                   // an IP camera: nothing to encode or send, only results to show
+    if (this.rtsp) {                   // an IP camera: nothing to encode or send; results and the camera's video come back
       this.net = true; this.camInfo = null;
       this.sending = true;
       this.sendZones();
+      this.askVideo();
       return;
     }
     const base = { width: W, height: H, bitrate: 3_500_000, framerate: FPS, latencyMode: 'realtime', avc: { format: 'annexb' } };
@@ -362,6 +417,8 @@ class Panel {
     this.frames = []; this.results.clear();
     if (this.shown && this.shown.bmp) { try { this.shown.bmp.close(); } catch (e) {} }
     this.shown = null;
+    this.closeDecoder();
+    this.vfail = false; this.verr = 0;
     if (this.net) { this.net = false; this.camW = W; this.camH = H; this.stage.style.aspectRatio = ''; this.resize(); }
   }
   // an IP camera connected, dropped, or was refused: its boxes are in the camera's own frame size
@@ -372,16 +429,126 @@ class Panel {
       this.stage.style.aspectRatio = m.w + ' / ' + m.h;
       this.resize();
     } else if (m.state !== 'online') {
+      if (this.shown && this.shown.bmp) this.shown.bmp.close();
       this.shown = null;
+      this.closeDecoder();             // the stream starts again at a key frame when the camera is back
     }
+  }
+
+  // ---------- an IP camera's video: about a second per message, decoded here and shown with each frame's own boxes
+  askVideo() {
+    if (!('VideoDecoder' in window)) return;                  // boxes only
+    if (ws && ws.readyState === 1 && this.pipe >= 0) ws.send(JSON.stringify({ op: 'video', cam: this.pipe, on: true }));
+  }
+  closeDecoder() {
+    if (this.vdec) { try { this.vdec.close(); } catch (e) {} }
+    this.vdec = null; this.vcodec = ''; this.vstarted = false;
+    this.vq.forEach((f) => f.close());
+    this.vq = []; this.vchunks = [];
+    this.vlast = -1e9; this.vt0 = 0;
+  }
+  // hand the decoder a few frames at a time: decoded frames are large, and some decoders stop when many are held
+  pump() {
+    const d = this.vdec;
+    while (d && d.state === 'configured' && this.vchunks.length && this.vq.length + d.decodeQueueSize < 8) {
+      try { d.decode(this.vchunks.shift()); } catch (e) { this.vstarted = false; this.vchunks = []; }
+    }
+  }
+  openDecoder(codec) {
+    this.closeDecoder();
+    const dec = new VideoDecoder({
+      output: (f) => {
+        if (this.vdec !== dec) { f.close(); return; }
+        this.vq.push(f);
+        this.vlast = performance.now();
+        this.verr = 0;
+      },
+      error: (e) => {
+        if (this.vdec !== dec) return;
+        this.vdec = null; this.vcodec = ''; this.vstarted = false;
+        if (++this.verr >= 3 || e.name === 'NotSupportedError') {
+          this.vfail = true;
+          toast('This browser cannot play the video of camera ' + (this.i + 1) + ' (' + codec + '); its boxes are still shown.', 7000);
+        }
+      },
+    });
+    try { dec.configure({ codec, optimizeForLatency: true }); } catch (e) { this.vfail = true; return; }
+    this.vdec = dec; this.vcodec = codec;
+  }
+  // one message: "FPV1", camera, codec, frame count, width, height, frames per second x 1000, arrival time; then per
+  // frame its number, byte count and key flag; then the frames (the layout is in API.md)
+  onVideo(buf) {
+    if (this.vfail || !this.net) return;
+    const dv = new DataView(buf);
+    const codec = dv.getUint8(5), n = dv.getUint16(6, true), fps = dv.getUint32(12, true) / 1000, t0 = dv.getFloat64(16, true);
+    const dt = t0 - this.vt0;
+    if (this.vt0 > 0 && dt > 0.2 && dt < 3 && this.vn) this.vfps += (Math.min(120, Math.max(1, this.vn / dt)) - this.vfps) * 0.3;
+    else if (fps >= 1 && !this.vt0) this.vfps = fps;
+    this.vt0 = t0; this.vn = n;
+    let off = 24 + 16 * n;
+    for (let i = 0; i < n && off <= buf.byteLength; i++) {
+      const e = 24 + 16 * i;
+      const lo = dv.getUint32(e, true), hi = dv.getUint32(e + 4, true), size = dv.getUint32(e + 8, true), key = dv.getUint8(e + 12) === 1;
+      const au = new Uint8Array(buf, off, size);
+      off += size;
+      if (key) {                       // a decoder is set up (again) at a key frame, from that frame's parameter sets
+        const c = codecOf(codec, au);
+        if (!this.vdec || c !== this.vcodec) this.openDecoder(c);
+      }
+      if (!this.vdec || this.vdec.state !== 'configured' || (!this.vstarted && !key)) continue;
+      this.vstarted = true;
+      // the frame number travels through the decoder as the timestamp; a frame without a result gets a negative one
+      const ts = hi === 0xFFFFFFFF ? -(++this.vneg) : hi * 4294967296 + lo;
+      this.vchunks.push(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data: au }));
+    }
+    // far behind (the tab was hidden, or the computer is slow): carry on from the newest key frame that is waiting
+    if (this.vchunks.length > this.vfps * 3) {
+      let k = this.vchunks.length - 1;
+      while (k > 0 && this.vchunks[k].type !== 'key') k--;
+      if (k > 0) { this.vchunks.splice(0, k); this.vq.forEach((f) => f.close()); this.vq = []; }
+      else if (this.vchunks.length > this.vfps * 20) { this.vchunks = []; this.vstarted = false; }
+    }
+    this.pump();
+  }
+  // a camera the service reads from its own list: nothing to pick here, the page attaches to it
+  watch(k, cam, zones) {
+    this.fixed = true; this.rtsp = null;
+    this.pipe = k; this.net = true; this.sending = true;
+    // also after the service started the pipeline again: frame numbers begin anew, so nothing old may be kept
+    this.seq = 0; this.maxRes = -1; this.vseq = -1; this.results.clear();
+    this.closeDecoder();
+    if (this.shown && this.shown.bmp) this.shown.bmp.close();
+    this.shown = null;
+    this.sel.innerHTML = '';
+    const o = document.createElement('option');
+    o.textContent = 'IP camera' + (cam.id != null ? ': ' + cam.id : '');
+    this.sel.appendChild(o);
+    this.sel.disabled = true;
+    $('.empty', this.el).hidden = true;
+    this.camInfo = null;
+    if (cam.state) this.onCamera(cam);
+    this.setZones(zones || []);
+    this.askVideo();
+  }
+  // zones as the service holds them (another page may have drawn them)
+  setZones(zones) {
+    this.zones = zones.map((z) => ({ id: z.id, name: z.name || 'Zone ' + z.id, color: COLORS[(z.id - 1) % COLORS.length], pts: z.pts }));
+    this.renderZoneList();
   }
 
   // ---------- results from the pipeline: one message per frame, matched to the kept frame by its number
   onResult(m) {
-    if (this.net) {                    // no picture to line the boxes up with: show the newest ones at once
-      this.shown = { bmp: null, boxes: m.b };
+    if (this.net) {
       this.resN++;
       if (m.det) this.gpuMs += (m.ms - this.gpuMs) * 0.1;
+      // kept until the frame with this number has come through the video decoder (about a second later)
+      this.results.set(m.seq, m.b);
+      if (m.seq > this.maxRes) this.maxRes = m.seq;
+      if (this.results.size > 900) { let drop = this.results.size - 600; for (const q of this.results.keys()) { if (drop-- <= 0) break; this.results.delete(q); } }
+      if (!this.vq.length && performance.now() - this.vlast > 3000) {       // no picture (yet): show the newest boxes at once
+        if (this.shown && this.shown.bmp) this.shown.bmp.close();
+        this.shown = { bmp: null, boxes: m.b };
+      }
       return;
     }
     this.results.set(m.seq, m.b);
@@ -461,13 +628,13 @@ class Panel {
     this.zonesChanged();
   }
   zonesChanged() {
-    localStorage.setItem('fpzones:' + this.i, JSON.stringify(this.zones));
+    if (!this.fixed) localStorage.setItem('fpzones:' + this.i, JSON.stringify(this.zones));
     this.renderZoneList();
     this.sendZones();
   }
   sendZones() {
     if (!ws || ws.readyState !== 1 || state !== 'running' || this.pipe < 0) return;
-    ws.send(JSON.stringify({ op: 'zones', cam: this.pipe, zones: this.zones.map((z) => ({ id: z.id, pts: z.pts })) }));
+    ws.send(JSON.stringify({ op: 'zones', cam: this.pipe, zones: this.zones.map((z) => ({ id: z.id, name: z.name, pts: z.pts })) }));
   }
   renderZoneList() {
     const ul = $('.zones', this.el);
@@ -480,7 +647,7 @@ class Panel {
       chip.style.background = z.color;
       const inp = document.createElement('input');
       inp.type = 'text'; inp.value = z.name; inp.maxLength = 30; inp.setAttribute('aria-label', 'Zone name');
-      inp.onchange = () => { z.name = inp.value.trim() || 'Zone ' + z.id; localStorage.setItem('fpzones:' + this.i, JSON.stringify(this.zones)); };
+      inp.onchange = () => { z.name = inp.value.trim() || 'Zone ' + z.id; this.zonesChanged(); };    // the service keeps the name too
       const cnt = document.createElement('span');
       cnt.className = 'count'; cnt.dataset.zone = z.id; cnt.textContent = '0';
       cnt.title = 'People in this zone now';
@@ -499,7 +666,7 @@ class Panel {
     if (!name) return;
     let label = -1;
     for (const [l, n] of names) if (n.toLowerCase() === name.toLowerCase()) label = l;
-    if (label < 0) { label = nextLabel++; names.set(label, name); }
+    if (label < 0) { label = Math.max(nextLabel, names.size ? Math.max(...names.keys()) + 1 : 0); nextLabel = label + 1; names.set(label, name); }
     if (label >= 300) { toast('Name list is full'); return; }
     ws.send(JSON.stringify({ op: 'enroll', cam: this.pipe, track: this.enrollTrack, label, name }));
     $('.enroll', this.el).hidden = true;
@@ -534,6 +701,21 @@ class Panel {
         this.results.delete(f.seq);
       }
     }
+    if (this.net && this.vq.length) {
+      // IP camera video: the decoded frames are played at the camera's pace, each with the boxes of its own number
+      if (now - this.vnext > 400) this.vnext = now + 250;         // the first frame, or play-out ran dry: gather a little first
+      if (now >= this.vnext) {
+        const f = this.vq.shift();
+        const wait = (this.vchunks.length + this.vq.length) / this.vfps;      // seconds of video in hand
+        this.vnext += 1000 / this.vfps / (wait > 2.5 ? 1.5 : wait > 1.6 ? 1.1 : 1);  // a little faster when too much is waiting
+        const boxes = f.timestamp >= 0 ? this.results.get(f.timestamp) : null;
+        if (f.timestamp >= 0) { this.vseq = f.timestamp; this.results.delete(f.timestamp); }
+        const before = this.shown;
+        this.shown = { bmp: f, boxes: boxes || (before ? before.boxes : []) };
+        if (before && before.bmp) before.bmp.close();
+      }
+    }
+    if (this.net) this.pump();
     const c = this.ctx, cw = this.canvas.width, ch = this.canvas.height, k = cw / this.camW, dpr = this.dpr;
     const img = this.sending ? (this.shown && this.shown.bmp) : this.preview;
     c.fillStyle = '#000';
@@ -542,11 +724,12 @@ class Panel {
     c.lineJoin = 'round';
     c.font = `600 ${12 * dpr}px -apple-system, "Segoe UI", sans-serif`;
     c.textBaseline = 'top';
-    if (this.net || (this.rtsp && !this.sending)) {
+    if ((this.net && !img) || (this.rtsp && !this.sending)) {
       c.fillStyle = '#b8b8b2';
       const st = this.camInfo ? this.camInfo.state : (this.sending ? 'connecting' : '');
       c.fillText(!this.sending ? 'IP camera chosen. Start the pipeline to connect.'
-        : st === 'online' ? 'IP camera: the service reads the video itself, so only the boxes are shown here.'
+        : st === 'online' ? (this.vfail || !('VideoDecoder' in window) ? 'IP camera: this browser cannot play its video, so only the boxes are shown.'
+          : 'IP camera online: boxes now, the picture follows at its next key frame.')
         : 'IP camera ' + st + (this.camInfo && this.camInfo.detail ? ': ' + this.camInfo.detail : '…'), 10 * dpr, ch - 22 * dpr);
     }
     // zones, in drawing order (later ones lie on top, as in the pipeline)
@@ -624,7 +807,9 @@ class Panel {
     const ci = this.camInfo;
     $('.stats', this.el).textContent = this.net
       ? (ci && ci.state === 'online' ? `online ${ci.w}×${ci.h}, ${ci.fps} fps, ${ci.codec}` : (ci ? ci.state : 'connecting'))
-        + ` · results ${this.fpsRes} fps · GPU ${Math.round(this.gpuMs)} ms`
+        + ` · results ${this.fpsRes} fps`
+        + (performance.now() - this.vlast < 3000 && this.vseq >= 0 ? ` · picture ${Math.max(0, (this.maxRes - this.vseq) / this.vfps).toFixed(1)} s behind` : ' · no picture')
+        + ` · GPU ${Math.round(this.gpuMs)} ms`
       : this.sending
       ? `sent ${this.fpsSent} fps · results ${this.fpsRes} fps · shown ${Math.round(this.delay)} ms behind · GPU ${Math.round(this.gpuMs)} ms`
       : '';
@@ -638,18 +823,38 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { if (state === 'idle') setStatus('Connected', 'ok'); };
   ws.onclose = () => {
+    standing = false;
     if (state !== 'idle') localStop();
     setStatus('Not connected to the laptop', 'bad');
     setTimeout(connect, 1500);
   };
   ws.onmessage = (ev) => {
-    if (typeof ev.data !== 'string') return;
+    if (typeof ev.data !== 'string') {                        // about a second of an IP camera's video
+      const b = ev.data;
+      if (b.byteLength >= 24 && new Uint32Array(b.slice(0, 4))[0] === 0x31565046) {       // "FPV1"
+        const cam = new Uint8Array(b, 4, 1)[0];
+        const p = panels.find((q) => q.pipe === cam);
+        if (p) p.onVideo(b);
+      }
+      return;
+    }
     let m;
     try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (!m.event) { const p = panels.find((q) => q.pipe === m.cam); if (p) p.onResult(m); return; }
-    if (m.event === 'ready') onReady(m);
-    else if (m.event === 'stopped') { if (state !== 'idle') { localStop(); toast(m.reason || (m.code ? 'The pipeline stopped (exit code ' + m.code + ')' : 'Pipeline stopped'), 6000); } }
-    else if (m.event === 'error') { localStop(); toast('Could not start the pipeline: ' + m.message, 8000); }
+    if (m.event === 'ready') { if (standing) setStatus(`Watching ${active.length} camera${active.length > 1 ? 's' : ''} the service reads by itself`, 'ok'); else onReady(m); }
+    else if (m.event === 'stopped') {
+      // the service's own cameras: it starts the pipeline again by itself and describes the session anew
+      if (standing) toast(m.reason || 'The pipeline stopped. The service starts it again.', 8000);
+      else if (state !== 'idle') { localStop(); toast(m.reason || (m.code ? 'The pipeline stopped (exit code ' + m.code + ')' : 'Pipeline stopped'), 6000); }
+    }
+    else if (m.event === 'error') {
+      if (state === 'starting') { localStop(); toast('Could not start the pipeline: ' + m.message, 8000); }
+      else toast(m.message, 6000);
+    }
+    else if (m.event === 'session') onSession(m);
+    else if (m.event === 'zones_set') { const p = panels.find((q) => q.pipe === m.cam); if (p && !p.drawing) p.setZones(m.zones || []); }
+    else if (m.event === 'name') names.set(+m.label, m.name);
+    else if (m.event === 'video' && m.state === 'rejected') { /* a camera without video: its boxes are shown */ }
     else if (m.event === 'camera') { const p = panels.find((q) => q.pipe === m.cam); if (p) p.onCamera(m); }
     else if (m.event === 'enrolled') toast('Saved ' + (names.get(m.label) || 'face') + '. The name appears within a second.');
     else if (m.event === 'enroll_failed') toast('Could not save that face: the person left the view. Try again.');
@@ -657,7 +862,23 @@ function connect() {
   };
 }
 let active = [];
+// The service reads a fixed list of cameras by itself (FP_CAMERAS): show them, with the zones and names it holds.
+function onSession(m) {
+  if (!m.standing) return;
+  standing = true;
+  while (panels.length < m.cams) panels.push(new Panel(panels.length));
+  panels.forEach((p, k) => { p.el.hidden = k >= m.cams; });
+  names.clear();
+  for (const [l, n] of Object.entries(m.names || {})) names.set(+l, n);
+  state = 'running';
+  $('#start').hidden = true; $('#perm').hidden = true; $('#zoom').disabled = true;
+  active = panels.slice(0, m.cams);
+  const cams = m.cameras || [], zones = m.zones || {};
+  active.forEach((p, k) => p.watch(k, cams.find((x) => x.cam === k) || {}, zones[k] || zones[String(k)]));
+  setStatus(`Watching ${m.cams} camera${m.cams > 1 ? 's' : ''} the service reads by itself` + (m.ready ? '' : ' (the pipeline is starting)'), m.ready ? 'ok' : 'warn');
+}
 async function start() {
+  if (standing) return;
   if (state !== 'idle') { stop(); return; }
   if (!ws || ws.readyState !== 1) { toast('Not connected to the laptop yet'); return; }
   active = panels.filter((p) => p.hasSource());
@@ -685,12 +906,15 @@ async function onReady(m) {
 }
 function localStop() {
   state = 'idle';
+  panels.forEach((p) => { if (p.fixed) { p.fixed = false; p.sel.disabled = false; p.fillSources(); $('.empty', p.el).hidden = false; } p.el.hidden = false; });
+  $('#start').hidden = false;
   panels.forEach((p) => p.endSending());
   $('#start').textContent = 'Start pipeline';
   $('#zoom').disabled = false;
   setStatus(ws && ws.readyState === 1 ? 'Connected' : 'Not connected to the laptop', ws && ws.readyState === 1 ? 'ok' : 'bad');
 }
 function stop() {
+  if (standing) return;                // the cameras are the service's, not this page's
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ op: 'stop' }));
   localStop();
 }

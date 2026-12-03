@@ -9,9 +9,9 @@ itself is in [`../fastpipe/`](../fastpipe/README.md) and does not depend on anyt
 | `benchmarks/models/CANDIDATES.md` | Every model considered, with source and licence |
 | `benchmarks/models/results/` | Raw result files behind the tables |
 | `benchmarks/models/eval/` | The evaluators, with the batch files that ran them in `eval/run/` |
-| `live/` | The camera service and its test page: IP cameras (RTSP) or browser video in, boxes, zones, names and a per-second presence summary out ([live/README.md](live/README.md)) |
+| `live/` | The camera service and its test page: IP cameras (RTSP) or browser video in; boxes, zones, names, a per-second presence summary and the IP cameras' video out. With a camera list it runs with nobody connected ([live/README.md](live/README.md)) |
 | `live/API.md` | The service's endpoints and data formats, health probes included |
-| `live/test/` | Test tools: a stand-in RTSP camera server, runners for the pipeline and the service, unit tests of the presence summary |
+| `live/test/` | Test tools: a stand-in RTSP camera server, a stand-in for the pipeline (no GPU), runners for the pipeline and the service, tests of the service and of the presence summary |
 | `tools/bench/` | Stress runs and profiling |
 | `tools/check/` | Checks against a reference: embeddings, boxes, tracker, match scores |
 | `tools/clips/` | Make the test clips with FFmpeg |

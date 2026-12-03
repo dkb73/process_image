@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Run one session of IP cameras through the service (bridge.py) and report what it answered (standard library only).
 
-usage: rtsp_session.py [--bridge http://127.0.0.1:8765] [--secs 20] [--zones] [--enroll NAME] [--add-at S] SRC [SRC ...]
+usage: rtsp_session.py [--bridge http://127.0.0.1:8765] [--secs 20] [--zones] [--enroll NAME] [--add-at S] [--video]
+                       SRC [SRC ...]
+       rtsp_session.py --watch [--bridge ...] [--secs 20] [--zones] [--enroll NAME] [--video]
 
 One SRC per camera: rtsp://...  or  <id>=rtsp://...  (the id is what GET /presence reports as CamID).
 
@@ -9,6 +11,10 @@ One SRC per camera: rtsp://...  or  <id>=rtsp://...  (the id is what GET /presen
   --enroll NAME  after 6 s, names a face of camera 0 NAME (the largest one that has been in view for 2 s and has been
                  through recognition; up to 3 tries), then looks for NAME in GET /presence
   --add-at S     starts with the last camera's slot empty and attaches it S seconds later ("camera" command)
+  --video        asks for every camera's video ("video" command) and checks the pieces that arrive: how often, how many
+                 frames, and whether each frame's number is the number of a result line
+  --watch        does not start a session: attaches to the one the service runs from its own camera list (FP_CAMERAS),
+                 and does not stop it at the end
 
 Prints the camera events, the result rate per camera, what GET /readyz says about the session, and a summary of
 GET /presence for the run.
@@ -26,7 +32,7 @@ import urllib.request
 
 
 class WS:
-    """Just enough of a WebSocket client: masked text frames out, text frames in."""
+    """Just enough of a WebSocket client: masked text frames out; text frames in as str, binary frames as bytes."""
 
     def __init__(self, host, port):
         self.s = socket.create_connection((host, port), timeout=10)
@@ -63,6 +69,8 @@ class WS:
                 return None
             if op == 1:
                 return data.decode()
+            if op == 2:
+                return data
 
 
 def get(url):
@@ -75,6 +83,7 @@ def get(url):
 
 def main(argv):
     bridge, secs, zones, enroll, add_at, srcs = "http://127.0.0.1:8765", 20.0, False, None, None, []
+    video = watch = False
     it = iter(argv)
     for a in it:
         if a == "--bridge":
@@ -87,17 +96,26 @@ def main(argv):
             enroll = next(it)
         elif a == "--add-at":
             add_at = float(next(it))
+        elif a == "--video":
+            video = True
+        elif a == "--watch":
+            watch = True
         else:
             cid, sep, url = a.partition("=rtsp")
             srcs.append({"url": "rtsp" + url, "id": cid} if sep else {"url": a, "id": None})
-    if not srcs:
+    if not srcs and not watch:
         raise SystemExit(__doc__)
     u = urllib.parse.urlsplit(bridge)
     ws = WS(u.hostname, u.port or 80)
-    n = len(srcs)
+    n = len(srcs) if srcs else 64
     count = [0] * n
     latest = [None] * n
     events, other = [], []
+    numbers = [set() for _ in range(n)]          # numbers of the result lines (kept only with --video)
+    vid = [{"pieces": 0, "key": 0, "frames": 0, "numbered": 0, "bytes": 0, "times": [], "seqs": [], "bad": 0,
+            "codec": 0, "size": ""} for _ in range(n)]
+    session = {}
+    attached = threading.Event()
     seen = {}                       # camera 0: track -> when it was first seen
     tries = {"n": 0, "pending": False, "done": None}
     ready = threading.Event()
@@ -108,16 +126,47 @@ def main(argv):
             line = ws.recv()
             if line is None:
                 return
+            if isinstance(line, bytes):                    # about a second of one camera's video (API.md has the layout)
+                if len(line) < 24 or line[:4] != b"FPV1":
+                    other.append((round(time.time() - t0[0], 1), {"binary message that is not video": len(line)}))
+                    continue
+                cam, codec, k, w, h = struct.unpack_from("<BBHHH", line, 4)
+                v = vid[cam]
+                v["pieces"] += 1
+                v["codec"], v["size"] = codec, f"{w}x{h}"
+                v["times"].append(time.time())
+                v["bytes"] += len(line)
+                off, first_key = 24 + 16 * k, False
+                for j in range(k):
+                    seq, size, key = struct.unpack_from("<QIB", line, 24 + 16 * j)
+                    au = line[off:off + size]
+                    off += size
+                    if len(au) != size or au[:3] not in (b"\0\0\1", b"\0\0\0"):
+                        v["bad"] += 1
+                    v["frames"] += 1
+                    first_key = first_key or (j == 0 and key == 1)
+                    if seq != 0xFFFFFFFFFFFFFFFF:
+                        v["numbered"] += 1
+                        v["seqs"].append(seq)
+                v["key"] += first_key
+                if off != len(line):
+                    v["bad"] += 1
+                continue
             m = json.loads(line)
             if "event" not in m:
                 count[m["cam"]] += 1
                 latest[m["cam"]] = m
+                if video:
+                    numbers[m["cam"]].add(m["seq"])
                 if m["cam"] == 0:
                     for b in m["b"]:
                         seen.setdefault(b[4], time.time())
             elif m["event"] == "ready":
                 t0[0] = time.time()
                 ready.set()
+            elif m["event"] == "session":
+                session.update(m)
+                attached.set()
             elif m["event"] == "camera":
                 events.append((round(time.time() - t0[0], 1), m.get("cam"), m.get("state"),
                                f'{m["w"]}x{m["h"]} {m["fps"]:g} fps {m["codec"]}' if m.get("state") == "online" else m.get("detail", "")))
@@ -133,9 +182,22 @@ def main(argv):
     if add_at is not None:
         first[-1] = None
     t_start = time.time()
-    ws.send({"op": "start", "sources": first, "zoom": 1.0})
-    if not ready.wait(90):
-        raise SystemExit(f"the pipeline did not report ready in 90 s: {other}")
+    if watch:
+        if not attached.wait(10) or not session.get("standing"):
+            raise SystemExit(f"the service is not running cameras of its own (no session event): {other}")
+        n = session["cams"]
+        srcs = [{"id": c.get("id"), "url": None} for c in sorted(session.get("cameras", []), key=lambda c: c["cam"])]
+        srcs += [{"id": None, "url": None}] * (n - len(srcs))
+        print("attached to the service's own session: ready %s, %d cameras, zones on %d of them, %d names"
+              % (session.get("ready"), n, len(session.get("zones") or {}), len(session.get("names") or {})))
+        t0[0] = time.time()
+    else:
+        ws.send({"op": "start", "sources": first, "zoom": 1.0})
+        if not ready.wait(90):
+            raise SystemExit(f"the pipeline did not report ready in 90 s: {other}")
+    if video:
+        for i in range(n):
+            ws.send({"op": "video", "cam": i, "on": True})
     if zones:
         for i in range(n):
             ws.send({"op": "zones", "cam": i, "zones": [{"id": 1, "pts": [[0, 0], [0.5, 0], [0.5, 1], [0, 1]]},
@@ -163,12 +225,22 @@ def main(argv):
     time.sleep(2.5)                                    # let the last seconds finish (presence waits 2 s)
     code, recs = get(bridge + f"/presence?since={int(t_start)}")
     newest = get(bridge + "/presence")[1]
-    ws.send({"op": "stop"})
+    if not watch:
+        ws.send({"op": "stop"})
     time.sleep(0.5)
 
     print(f"{n} camera(s), {el:.0f} s")
     for i in range(n):
         print(f"  cam {i} ({srcs[i]['id'] or i}): {final[i]} result lines, {final[i] / el:.1f} per second")
+    if video:
+        for i in range(n):
+            v = vid[i]
+            gaps = [b - a for a, b in zip(v["times"], v["times"][1:])]
+            hit = sum(1 for q in v["seqs"] if q in numbers[i])
+            print(f"  cam {i} video: {v['pieces']} pieces ({v['key']} start with a key frame), {v['frames']} frames, "
+                  f"{v['numbered']} numbered, {hit} with the number of a result line received here, {v['bad']} malformed; "
+                  + (f"{sum(gaps) / len(gaps):.2f} s apart (longest {max(gaps):.2f}), " if gaps else "")
+                  + f"{v['bytes'] / max(el, 1) / 1e6 * 8:.2f} Mbit/s, {'H.265' if v['codec'] == 2 else 'H.264'} {v['size']}")
     for e in events:
         print("  event at %5.1f s: cam %s %s %s" % e)
     for t, m in other:

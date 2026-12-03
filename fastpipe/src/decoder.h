@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -77,6 +78,15 @@ struct CamStatus {
     std::string codec, detail;
 };
 
+// About one second of a network camera's video as it arrived (compressed), written to a file for whoever shows it.
+struct VideoPiece {
+    std::string path;
+    int64_t first_seq = -1;     // frame number of its first frame (-1: that frame gave no result)
+    int n = 0;                  // frames in it
+    bool key = false;           // its first frame is a key frame: a decoder can start here
+    size_t bytes = 0;
+};
+
 class VideoDecoder {
 public:
     VideoDecoder(const std::string& path, AVBufferRef* hw_device);
@@ -96,6 +106,12 @@ public:
     void set_url(const std::string& url);
     void abort() { abort_ = true; }                 // a network read in progress returns at once (shutdown)
     bool take_status(CamStatus& out);               // true once after each change of a network camera's state
+    // Video relay of a network camera: with it on, the compressed frames are also written, about a second at a time,
+    // to <dir>/cam<cam>.<k>.fpv (format: see relay_flush in decoder.cpp). Each frame carries the number its result
+    // has. The files are for a reader that deletes them; the decoder itself keeps only the newest four.
+    void video_out(const std::string& dir, int cam) { vdir_ = dir; vcam_ = cam; }
+    void set_relay(bool on) { relay_ = on && !vdir_.empty(); }       // callable from any thread
+    bool take_piece(VideoPiece& out);               // true once per finished piece
     int64_t seq() const { return seq_; }            // live: frame number of the frame next() just returned
     double t_arrival() const { return t_arr_; }     // live: when that frame's last byte arrived
     double fps() const { return fps_; }
@@ -138,15 +154,38 @@ private:
     int64_t net_seq_ = -1;
     int since_open_ = 0, rejected_ = 0;
     // frame rate measured on this address (0 = the stream's stated rate is used)
-    double t_meas_ = 0, fps_fix_ = 0;
+    double t_meas_ = 0, fps_fix_ = 0, m_prev_ = 0;
     int n_meas_ = 0;
     bool measured_ = false;
+    // video relay
+    struct RelayAU {
+        int64_t id, seq;        // id: packet number (travels through the decoder as pts); seq: its frame's number
+        bool key, done;         // done: its frame came out of the decoder, so seq is known
+        double t;               // arrival time
+        std::vector<uint8_t> data;
+    };
+    void relay_packet();                    // remember the packet just read
+    void relay_frame();                     // the frame just decoded: its packet now has a frame number
+    void relay_pump(bool all);              // move packets whose number is known into the piece, in stream order
+    void relay_flush();                     // write the piece to its file
+    void relay_drop();                      // forget what is not written yet
+    std::string vdir_;
+    int vcam_ = 0, vcodec_ = 0;             // vcodec_: 1 H.264, 2 H.265, 0 a codec that is not relayed
+    std::atomic<bool> relay_{false};
+    bool relaying_ = false;
+    int64_t pkt_id_ = 0, piece_no_ = 0;
+    std::deque<RelayAU> pend_;              // read but not in a piece yet, in stream (decode) order
+    std::vector<RelayAU> piece_;
+    size_t piece_bytes_ = 0;
+    double piece_t0_ = 0;
+    std::deque<VideoPiece> pieces_;         // written, not yet reported
 };
 
 struct CamSource;
 struct DecodedSink {
     virtual void on_frame() = 0;   // wake-up hint for the scheduler
     virtual void on_camera(int /*cam*/, const CamStatus&) {}       // a network camera connected or dropped
+    virtual void on_video(int /*cam*/, const VideoPiece&) {}       // a piece of a network camera's video is on disk
     // A live camera's frames changed size or rate. True = the ring now has that size and the frame may be queued.
     virtual bool on_format(CamSource*, int /*w*/, int /*h*/, double /*fps*/) { return true; }
     virtual ~DecodedSink() = default;

@@ -75,6 +75,7 @@ struct Config {
     float det_zoom = 1.0f;
     int live_w = 1280, live_h = 720;
     double live_fps = 30;
+    std::string live_video;     // folder for the video pieces of network cameras ("" = no video relay)
 };
 
 // Host buffer that the GPU reads or writes: zero-copy mapped memory, or pinned host + device copy.
@@ -189,6 +190,7 @@ public:
     void run_live(int n);                 // n live cameras until stdin closes; control lines on stdin, results on stdout
     void on_frame() override;
     void on_camera(int cam, const CamStatus& st) override;
+    void on_video(int cam, const VideoPiece& p) override;
     bool on_format(CamSource* src, int w, int h, double fps) override;
 
 private:

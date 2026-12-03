@@ -207,6 +207,8 @@ VideoDecoder::VideoDecoder(const std::string& pipe_path, AVBufferRef* hw, int w,
 }
 
 VideoDecoder::~VideoDecoder() {
+    for (int64_t k = std::max<int64_t>(0, piece_no_ - 8); k < piece_no_; ++k)
+        std::remove((vdir_ + "/cam" + std::to_string(vcam_) + "." + std::to_string(k) + ".fpv").c_str());
     av_frame_free(&frame_);
     av_packet_free(&pkt_);
     avcodec_free_context(&cc_);
@@ -278,6 +280,7 @@ bool VideoDecoder::net_open() {
     if (stream_ < 0 || !codec) return fail("no video stream this build can decode");
     AVStream* st = fmt_->streams[stream_];
     codec_ = avcodec_get_name(st->codecpar->codec_id);
+    vcodec_ = st->codecpar->codec_id == AV_CODEC_ID_H264 ? 1 : st->codecpar->codec_id == AV_CODEC_ID_HEVC ? 2 : 0;
     ncc_ = avcodec_alloc_context3(codec);
     avcodec_parameters_to_context(ncc_, st->codecpar);
     ncc_->hw_device_ctx = av_buffer_ref(hw_);
@@ -295,11 +298,16 @@ bool VideoDecoder::net_open() {
     fps_ = fps_fix_ > 0 ? fps_fix_ : std::round(f * 100.0) / 100.0;
     announced_ = false;
     since_open_ = rejected_ = n_meas_ = 0;
+    m_prev_ = 0;
     measured_ = fps_fix_ > 0;
     return true;
 }
 
 void VideoDecoder::net_close(const std::string& why) {
+    if (relaying_) {                                    // the frames read so far still go out
+        relay_pump(true);
+        relay_flush();
+    }
     avcodec_free_context(&ncc_);
     if (fmt_) avformat_close_input(&fmt_);
     if (why.empty()) return;                            // a new address or a detach: nothing to report
@@ -310,6 +318,128 @@ void VideoDecoder::net_close(const std::string& why) {
     retry_s_ = std::min(retry_s_ * 2.0, 10.0);
 }
 
+// ---- video relay: the compressed frames of a network camera, about a second per file
+// True when an Annex B access unit starts a key picture: H.264 IDR, H.265 IRAP. Stops at the first slice.
+static bool annexb_key(const uint8_t* d, size_t n, bool hevc) {
+    for (size_t i = 0; i + 3 < n; ++i) {
+        if (d[i] || d[i + 1] || d[i + 2] != 1) continue;
+        const int t = hevc ? (d[i + 3] >> 1) & 0x3F : d[i + 3] & 0x1F;
+        if (hevc ? (t >= 16 && t <= 21) : t == 5) return true;
+        if (hevc ? t < 32 : (t >= 1 && t <= 4)) return false;     // another kind of slice
+        i += 2;
+    }
+    return false;
+}
+
+bool VideoDecoder::take_piece(VideoPiece& out) {
+    if (pieces_.empty()) return false;
+    out = std::move(pieces_.front());
+    pieces_.pop_front();
+    return true;
+}
+
+void VideoDecoder::relay_drop() {
+    pend_.clear();
+    piece_.clear();
+    piece_bytes_ = 0;
+}
+
+// The packet just read gets a number that travels through the decoder as its pts, so the frame that comes out of it
+// (possibly several packets later, and in display order) can be matched to it.
+void VideoDecoder::relay_packet() {
+    const int64_t id = pkt_id_++;
+    pkt_->pts = id;
+    pkt_->dts = AV_NOPTS_VALUE;
+    const bool on = relay_ && vcodec_ != 0;
+    if (on != relaying_) {
+        relaying_ = on;
+        relay_drop();
+    }
+    if (!on) return;
+    RelayAU a{id, -1, annexb_key(pkt_->data, (size_t)pkt_->size, vcodec_ == 2), false, t_arr_, {}};
+    if (a.key) {            // parameter sets first: some cameras send them only once, when the connection opens
+        const AVCodecParameters* par = fmt_->streams[stream_]->codecpar;
+        const uint8_t* x = par->extradata;
+        if (par->extradata_size > 4 && !x[0] && !x[1] && (x[2] == 1 || (!x[2] && x[3] == 1)))
+            a.data.assign(x, x + par->extradata_size);
+    }
+    a.data.insert(a.data.end(), pkt_->data, pkt_->data + pkt_->size);
+    pend_.push_back(std::move(a));
+}
+
+void VideoDecoder::relay_frame() {
+    if (!relaying_) return;
+    for (auto& a : pend_)
+        if (a.id == frame_->pts) {
+            a.seq = seq_;
+            a.done = true;
+            break;
+        }
+    relay_pump(false);
+}
+
+void VideoDecoder::relay_pump(bool all) {
+    const double now = now_s();
+    while (!pend_.empty()) {
+        RelayAU& a = pend_.front();
+        // A packet whose frame never came out (damaged, or dropped by the decoder) goes on without a number once it
+        // has waited 2 s or 32 newer packets are behind it: whoever decodes the stream still needs it.
+        if (!a.done && !all && pend_.size() <= 32 && now - a.t < 2.0) break;
+        if (!piece_.empty() && ((a.key && now - piece_t0_ >= 0.5) || piece_.size() >= 240 ||
+                                piece_bytes_ + a.data.size() > (6u << 20)))
+            relay_flush();          // a piece starts at a key frame when one comes; never more than 240 frames or 6 MB
+        if (piece_.empty()) piece_t0_ = now;
+        piece_bytes_ += a.data.size();
+        piece_.push_back(std::move(a));
+        pend_.pop_front();
+    }
+    if (!piece_.empty() && now - piece_t0_ >= 1.0) relay_flush();
+}
+
+// One piece = one file, little-endian:
+//   "FPV1", u8 camera, u8 codec (1 H.264, 2 H.265), u16 frames, u16 width, u16 height, u32 frames per second x 1000,
+//   f64 arrival time of the first frame (seconds since 1970)
+//   per frame: u64 frame number (all ones: no result for it), u32 bytes, u8 key frame, 3 zero bytes
+//   the frames, Annex B, back to back, in stream order
+// Written under a temporary name and renamed, so a reader never sees half a file.
+void VideoDecoder::relay_flush() {
+    if (piece_.empty()) return;
+    const size_t n = piece_.size();
+    std::vector<uint8_t> head(24 + 16 * n, 0);
+    auto put = [&](size_t at, uint64_t v, int bytes) { for (int i = 0; i < bytes; ++i) head[at + i] = (uint8_t)(v >> (8 * i)); };
+    std::memcpy(head.data(), "FPV1", 4);
+    head[4] = (uint8_t)vcam_;
+    head[5] = (uint8_t)vcodec_;
+    put(6, n, 2);
+    put(8, (uint64_t)w_, 2);
+    put(10, (uint64_t)h_, 2);
+    put(12, (uint64_t)std::llround(fps_ * 1000.0), 4);
+    std::memcpy(head.data() + 16, &piece_[0].t, 8);
+    for (size_t i = 0; i < n; ++i) {
+        put(24 + 16 * i, (uint64_t)piece_[i].seq, 8);        // -1 becomes all ones
+        put(24 + 16 * i + 8, piece_[i].data.size(), 4);
+        head[24 + 16 * i + 12] = piece_[i].key ? 1 : 0;
+    }
+    const std::string base = vdir_ + "/cam" + std::to_string(vcam_) + ".";
+    const std::string path = base + std::to_string(piece_no_) + ".fpv", tmp = path + ".tmp";
+    bool ok = false;
+    if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+        ok = std::fwrite(head.data(), 1, head.size(), f) == head.size();
+        for (size_t i = 0; ok && i < n; ++i) ok = std::fwrite(piece_[i].data.data(), 1, piece_[i].data.size(), f) == piece_[i].data.size();
+        ok = std::fclose(f) == 0 && ok;
+        ok = ok && std::rename(tmp.c_str(), path.c_str()) == 0;
+        if (!ok) std::remove(tmp.c_str());
+    }
+    if (ok) {
+        pieces_.push_back(VideoPiece{path, piece_[0].seq, (int)n, piece_[0].key, head.size() + piece_bytes_});
+        if (pieces_.size() > 8) pieces_.pop_front();
+    }
+    if (piece_no_ >= 4) std::remove((base + std::to_string(piece_no_ - 4) + ".fpv").c_str());   // nobody took it
+    ++piece_no_;
+    piece_.clear();
+    piece_bytes_ = 0;
+}
+
 AVFrame* VideoDecoder::next_net() {
     if (!fmt_) {
         if (now_s() < t_retry_) {
@@ -318,6 +448,7 @@ AVFrame* VideoDecoder::next_net() {
         }
         if (!net_open()) return nullptr;
     }
+    if (relaying_) relay_pump(false);                            // a piece is written on time even when no frame comes
     av_frame_unref(frame_);
     bool got = avcodec_receive_frame(ncc_, frame_) == 0;         // a frame may already be waiting in the decoder
     for (int guard = 0; !got && guard < 32; ++guard) {
@@ -339,6 +470,7 @@ AVFrame* VideoDecoder::next_net() {
             continue;
         }
         t_arr_ = now_s();
+        relay_packet();
         const int sr = avcodec_send_packet(ncc_, pkt_);
         av_packet_unref(pkt_);
         if (sr < 0) {                                              // e.g. packets before the first key frame
@@ -352,15 +484,18 @@ AVFrame* VideoDecoder::next_net() {
         got = avcodec_receive_frame(ncc_, frame_) == 0;
     }
     if (!got) return nullptr;
+    if (frame_->width != w_ || frame_->height != h_) announced_ = false;    // a new frame size is reported again
     w_ = frame_->width;
     h_ = frame_->height;
     matrix_ = frame_->colorspace == AVCOL_SPC_BT709 ? 1 : (frame_->colorspace == AVCOL_SPC_UNSPECIFIED ? (h_ >= 720 ? 1 : 0) : 0);
     seq_ = ++net_seq_;                    // frame numbers keep counting across reconnects
+    relay_frame();
     retry_s_ = 1.0;
     rejected_ = 0;
     // The stated frame rate can be wrong (some cameras state none, or twice the real one). Measure it once per
-    // address: over 8 s, starting 3 s after the first frame (the first second of a connection arrives in a burst),
-    // and take the measured rate when it is more than 20% off.
+    // address: over 8 s, starting 3 s after the first frame (the first second of a connection arrives in a burst).
+    // A measured rate more than 20% off replaces the stated one only when the next 8 s give the same rate again:
+    // with many cameras starting at once a backlog can still be arriving, and that rate does not repeat.
     ++since_open_;
     if (!measured_) {
         if (since_open_ == 1) {
@@ -368,11 +503,17 @@ AVFrame* VideoDecoder::next_net() {
         } else if (n_meas_ == 0) {
             if (t_arr_ - t_first_ >= 3.0) { t_meas_ = t_arr_; n_meas_ = since_open_; }
         } else if (t_arr_ - t_meas_ >= 8.0) {
-            measured_ = true;
             const double m = (since_open_ - n_meas_) / (t_arr_ - t_meas_);
-            if (m >= 1.0 && m <= 120.0 && std::fabs(m - fps_) > 0.2 * fps_) {
-                fps_ = fps_fix_ = std::round(m);
+            if (!(m >= 1.0 && m <= 120.0 && std::fabs(m - fps_) > 0.2 * fps_)) {
+                measured_ = true;         // the stated rate holds
+            } else if (m_prev_ > 0 && std::fabs(m - m_prev_) <= 0.1 * m_prev_) {
+                measured_ = true;
+                fps_ = fps_fix_ = std::round((m + m_prev_) / 2);
                 announced_ = false;       // report the camera again with the corrected rate
+            } else {
+                m_prev_ = m;              // measure once more
+                t_meas_ = t_arr_;
+                n_meas_ = since_open_;
             }
         }
     }
@@ -551,6 +692,8 @@ void DecodePool::loop(int t) {
         AVFrame* f = c->dec->next();
         CamStatus st;
         if (sink_ && c->dec->take_status(st)) sink_->on_camera(c->id, st);
+        VideoPiece vp;
+        while (sink_ && c->dec->take_piece(vp)) sink_->on_video(c->id, vp);
         if (!f) continue;
         CK(cudaStreamSynchronize(ff));
         c->fid = c->dec->seq();

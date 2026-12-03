@@ -9,6 +9,7 @@
 !fastpipe/src
 !fastpipe/setup/build_engines.sh
 !fastpipe-dev/live/bridge.py
+!fastpipe-dev/live/presence.py
 !fastpipe-dev/live/index.html
 !fastpipe-deploy/entrypoint.sh
 !fastpipe-deploy/healthcheck.py

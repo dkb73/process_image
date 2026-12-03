@@ -42,10 +42,21 @@ it was built from are in `.claude/memory/`.
 - **The service** is `fastpipe-dev/live/bridge.py` over `fastpipe --live`: one session at a time, up to 16 cameras
   (`FP_MAX_CAMS`, at most 64), no login. A camera is an IP camera read over RTSP by the pipeline itself (H.264 or
   H.265, its own size, reconnects by itself) or video pushed by a browser. `GET /presence` gives one record per
-  camera, zone and second (`fastpipe-dev/live/presence.py`). The session ends when the WebSocket that started it
-  closes. Endpoints, data formats and the `/healthz` and `/readyz` probes are in `fastpipe-dev/live/API.md`.
+  camera, zone and second (`fastpipe-dev/live/presence.py`). Endpoints, data formats and the `/healthz` and
+  `/readyz` probes are in `fastpipe-dev/live/API.md`.
+- **Two ways to run a session.** A client starts it and it ends when that client's WebSocket closes. Or
+  `FP_CAMERAS` names a JSON camera list: the service then runs those cameras with nobody connected, restarts the
+  pipeline when it dies, and clients only watch, set zones and name faces.
+- **Video back to clients** is for IP cameras only: the pipeline writes about one second of the camera's own
+  encoded video per file (`--live-video`, format `FPV1`, each frame with the number of its result line), and the
+  bridge forwards each file as one binary message to the clients that asked for that camera. The page decodes it
+  with WebCodecs and shows it about 1.3 s late with the boxes of the same frame. Nothing is re-encoded.
+- **Service tests without a GPU:** `fastpipe-dev/live/test/test_bridge.py` runs the bridge against
+  `fake_fastpipe.py` (44 tests, about a minute).
 - **IP cameras were tested only with a stand-in RTSP server** (`fastpipe-dev/live/test/rtsp_server.py`), never with a
-  real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. The table is in
+  real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. A camera list of
+  16 ran 15 minutes in the container with flat memory. The page's video playback was tried only against the
+  stand-in pipeline on a Mac, never against the GPU. The table and the not-tested list are in
   `fastpipe-dev/live/README.md`.
 - **Docker:** `fastpipe-deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
   662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.

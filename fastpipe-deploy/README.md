@@ -6,7 +6,9 @@ NVIDIA GPU, with a health check.
 **Status: built and run on one GPU machine** (3 December 2026): a Windows 11 laptop with an RTX 3060 Laptop GPU,
 WSL2 Ubuntu 24.04, Docker Engine 29.1.3 and NVIDIA Container Toolkit 1.19.0. The image is 662 MB. The container built
 its engines, decoded video on the GPU and returned results for a two-camera session of pushed video and for sessions
-of 3 and 16 IP cameras read over RTSP, and both probes behaved as described. What was and was not covered is under
+of 3 to 48 IP cameras read over RTSP. With a camera list it ran 16 cameras for 15 minutes and came back by itself
+after its pipeline was killed. Both probes behaved as described. No real IP camera was used, and
+`docker-compose.yml` was never run. What was and was not covered is under
 [Tested and not tested](#tested-and-not-tested).
 
 ## Files
@@ -14,7 +16,7 @@ of 3 and 16 IP cameras read over RTSP, and both probes behaved as described. Wha
 | File | Purpose |
 |---|---|
 | `Dockerfile` | Two stages. The build stage compiles `fastpipe`. The runtime stage holds what is needed to run it and the bridge |
-| `Dockerfile.dockerignore` | What is sent to the builder: only the files the Dockerfile copies |
+| `Dockerfile.dockerignore` | What is sent to the builder: only the files the Dockerfile copies. Read by BuildKit only |
 | `docker-compose.yml` | GPU access, port, volumes, restart policy and health check |
 | `entrypoint.sh` | Runs when the container starts: builds missing engines, then starts the bridge |
 | `healthcheck.py` | The container's health check: asks `/readyz` and prints what failed |
@@ -88,8 +90,9 @@ comes from.
   `libraries` check.
 - Engines are built with the host's TensorRT. After upgrading it, delete the engines volume so they are built again.
 
-**`bundled`.** `docker build --build-arg TENSORRT=bundled ...`. The image then holds TensorRT and needs no mount; with
-Compose, delete the `/opt/tensorrt` line from `docker-compose.yml`.
+**`bundled`.** `docker build --build-arg TENSORRT=bundled ...`. The image then holds TensorRT and needs no mount. With
+Compose, change two lines of `docker-compose.yml`: `TENSORRT: host` to `TENSORRT: bundled`, and delete the
+`/opt/tensorrt` volume line.
 
 ## The first start builds the engines
 
@@ -111,7 +114,7 @@ so `/readyz` cannot tell that they no longer load. `docker compose -f fastpipe-d
 ## Settings
 
 For Compose, set these in the shell or in a `.env` file beside `docker-compose.yml`. With `docker run`, pass the
-same names with `-e` (and the two folders with `-v`, as in the command above).
+same names with `-e`, the two folders with `-v` and the published address with `-p`, as in the command above.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -121,6 +124,7 @@ same names with `-e` (and the two folders with `-v`, as in the command above).
 | `FP_PUBLISH` | `127.0.0.1:8765` | Host address and port the service is published on |
 | `FP_SELFCHECK` | `0` | `1`: load both engines once at start-up before reporting ready. Adds about 7 seconds |
 | `FP_MAX_CAMS` | `16` | Most cameras one session may ask for, at most 64 |
+| `FP_CAMERAS_FILE` | unset | Compose only: a JSON camera list on the host. The service then runs those cameras by itself, with or without a client. Also remove the `#` in front of its volume line in `docker-compose.yml`. With `docker run`: `-v /path/cameras.json:/config/cameras.json:ro -e FP_CAMERAS=/config/cameras.json` |
 
 The bridge reads more variables (timings of the readiness rules, folders). They are listed in
 [`../fastpipe-dev/live/README.md`](../fastpipe-dev/live/README.md) and can be added under `environment:`.
@@ -140,7 +144,8 @@ Both are plain `GET` requests on the service port and need no login.
 - a library `fastpipe` needs is not found, which is what a missing TensorRT mount looks like;
 - `nvidia-smi` lists no GPU, or does not answer within 5 seconds (one answer is reused for 10 seconds);
 - a session is open and `fastpipe` has exited on its own, has not reported ready within 60 seconds, or has returned
-  no result while frames kept going in for more than 10 seconds;
+  no result for more than 10 seconds while frames kept going in or an IP camera was online;
+- a camera list is set and `fastpipe` has ended and waits to be started again;
 - `FP_SELFCHECK=1` and the start-up engine load is still running or has failed.
 
 A session that is open but receives no frames is ready. The body format, every field and the exact rules are in
@@ -164,6 +169,8 @@ With this Compose file and nothing else:
 | The bridge exits or is killed | The container exits. Docker starts it again (`restart: unless-stopped`). The engines are in the volume, so it is back in seconds |
 | The machine reboots, or the Docker daemon restarts | The container starts again, unless you had stopped it by hand |
 | `fastpipe` crashes during a session | The container keeps running. The page receives `{"event":"stopped","code":...}`. `/readyz` answers 503 until that page stops, starts again or disconnects. The next `start` launches a new `fastpipe` |
+| The camera list cannot be used (not found, not JSON, a bad entry) | The bridge stops at start-up, so the container exits and Docker starts it again, over and over. No probe ever answers; `docker logs fastpipe` gives the entry and the reason |
+| `fastpipe` crashes under a camera list | The container keeps running. The bridge starts `fastpipe` again after 2 seconds, then 4, 8, 16, and every 30 seconds while it keeps failing. `/readyz` answers 503 during each wait, so Docker calls the container `unhealthy` only when that goes on for about 90 seconds |
 | `/readyz` answers 503 three times in a row (about 90 seconds) | Docker marks the container `unhealthy`. **Docker does not restart it.** |
 | The GPU disappears from the container | `/readyz` fails on the `gpu` check and the container becomes `unhealthy`. It stays that way until someone restarts it |
 | `docker compose stop` or `down` | The bridge gets SIGTERM and exits at once. A running `fastpipe` ends with it. The container stays stopped |
@@ -193,6 +200,21 @@ it. On Docker's default network that covers cameras on the host's network. A cam
 the Docker gateway address (`docker network inspect bridge`), not at `127.0.0.1`. Nothing needs publishing for this:
 the connections go out.
 
+**A camera list.** By default a client starts the cameras and they stop when it disconnects. To have the service
+run them by itself, give it a file (`FP_CAMERAS_FILE` under Settings):
+
+```json
+[{"url": "rtsp://user:password@192.168.1.20:554/stream1", "id": "gate"},
+ {"url": "rtsp://192.168.1.21/live", "id": "lobby"}]
+```
+
+While a client takes a camera's video, the pieces pass through `/tmp/fplive` in the container's own writable
+layer, at the camera's bit rate, and are deleted as they are sent.
+
+The file holds the cameras' passwords. Keep it out of git and readable only by you and by uid 10001, the user the
+service runs as. The format and what clients may then do are in
+[`../fastpipe-dev/live/API.md`](../fastpipe-dev/live/API.md#cameras-the-service-runs-by-itself-fp_cameras).
+
 ## How the image is put together
 
 - **Base images:** `nvidia/cuda:12.6.3-devel-ubuntu24.04` to build, `nvidia/cuda:12.6.3-base-ubuntu24.04` to run. This
@@ -204,7 +226,8 @@ the connections go out.
   the NVIDIA Container Toolkit adds to the container only when the `video` capability is asked for. The image and
   the Compose file set `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`. The `nvidia/cuda` images leave `video` out.
 - **In the runtime image:** the CUDA runtime library, FFmpeg's libraries, Python for the bridge, `tini`, the
-  `fastpipe` binary, `build_engines.sh`, `bridge.py` and `index.html`. No compiler, no headers, no models, no engines.
+  `fastpipe` binary, `build_engines.sh`, `bridge.py`, `presence.py`, `index.html`, `entrypoint.sh` and
+  `healthcheck.py`. No compiler, no headers, no models, no engines.
   Of the 662 MB, 225 MB is Python, `tini` and FFmpeg's libraries, 162 MB the CUDA base, 88 MB Ubuntu, and 1 MB the
   pipeline.
 - **User:** the service runs as `fastpipe` (uid 10001), not root. A bind-mounted engines folder must be writable by
@@ -238,7 +261,14 @@ be added to the project root.
 | Image rebuilt with IP camera input | 662 MB as before. Started with the engines kept in the volume: `healthy` after 15 seconds |
 | 3 IP cameras outside the container (720p H.264, 1080p H.265, one attached 8 seconds in), with zones and a name | Each online about 1 second after it was asked for; 29.9 results per second per camera; `/readyz` 200 with the three cameras listed; `/presence` gave one record per camera, zone and second, and the name in 10 of them |
 | 16 IP cameras (720p H.264, 30 fps) | 29.7 results per second on every camera for 25 seconds; `/readyz` 200; container `healthy`, restart count 0 afterwards |
-| The page with two IP cameras | Boxes, zones and the camera's size, frame rate and codec shown; no browser error |
+| The page with two IP cameras | Boxes, zones and the camera's size, frame rate and codec shown; no browser error. This was before video came back to the page |
+| Image rebuilt with video back and the camera list | 662 MB. `healthy` about 20 seconds after the start; `FP_SELFCHECK=1` passed in 12.1 seconds |
+| 3 IP cameras with video, zones and a name | A piece of video every second per camera, 806, 806 and 677 frames in 25 seconds, each with the number of a result the client had received; `/readyz` 200 |
+| 32 and 48 IP cameras (`FP_MAX_CAMS=48`), 30 seconds each | 29.8 results per second on every camera; GPU 40% and 80% busy, its video decoder 55% and 95%; container `healthy` afterwards |
+| 48 IP cameras again, image rebuilt after the frame-rate fix | 29.9 results per second on every camera for 45 seconds; each camera announced once, at 30 fps (the run above had announced 8 of them a second time at a wrong rate); GPU 76%, video decoder 90% |
+| Camera list of 16 cameras (`FP_CAMERAS`, the file mounted at `/config`) | With no client: `/readyz` 200 and 273 `/presence` records 20 seconds after `healthy`. No camera address in `docker logs` |
+| The same for 15 minutes, one client taking the video of all 16 | 30.0 results per second on every camera; 908 pieces of video per camera, none malformed. `fastpipe` stayed at 2,216 MB, the bridge at 27 to 28 MB, GPU memory at 1,698 MiB |
+| `fastpipe` killed under the camera list | `/readyz` 503 (`restarting`) one second later; 200 with 16 of 16 cameras online within 20 seconds. The container was not restarted and stayed `healthy` |
 
 The one zone value that did not match is a face whose centre lies on a zone edge. The likely reason is that the test
 client rounds it to the other side; this was not verified.
@@ -250,21 +280,28 @@ client rounds it to the other side; this was not verified.
 - `entrypoint.sh`: no GPU, build fails, second start, another recogniser, no ONNX file, `.thr` file gone, engines
   folder not writable. These ran before the host-TensorRT change and were not repeated after it.
 - `healthcheck.py`: exit code 0 on 200, exit code 1 with the reasons on 503.
-- `docker compose config` accepted `docker-compose.yml` before the `FP_TENSORRT_DIR` line was added.
+- `docker compose config` (Compose 5.0.1) accepts the current `docker-compose.yml`, with and without
+  `FP_CAMERAS_FILE`.
+- The bridge with and without a camera list: `fastpipe-dev/live/test/test_bridge.py`, 44 tests.
 
 **Not run, so not known to work:**
 
-- **`docker-compose.yml`.** The test machine has no Compose plugin; the container was started with `docker run`.
+- **`docker-compose.yml`.** The test machine has no Compose plugin; the container was started with `docker run`
+  and the same mounts and variables. The commented-out camera-list volume line was therefore never used.
 - **`TENSORRT=bundled`.** Never built to the end. Its size is an estimate.
-- **BuildKit and `Dockerfile.dockerignore`.** The build used the older builder on a folder that held only the needed
-  files.
+- **BuildKit and `Dockerfile.dockerignore`.** The build used the older builder, which does not read that file, on a
+  folder that held only the needed files.
 - **An unhealthy container.** That Docker marks it `unhealthy` and leaves it running is what Docker documents; no
-  probe was made to fail three times in a row here.
+  probe was made to fail three times in a row here. The same goes for a camera list whose pipeline keeps failing,
+  and for a camera list that cannot be read.
 - **The GPU disappearing, a reboot of the machine, and a missing TensorRT mount** on the real image.
 - **A reverse proxy**, and listening on a network address other than the host's loopback.
 - **A real IP camera.** The cameras were recorded clips served over RTSP by `fastpipe-dev/live/test/rtsp_server.py`
-  on the same machine. More than 16 cameras were measured outside the container only
+  on the same machine. 64 cameras were measured outside the container only
   ([results](../fastpipe-dev/live/README.md#ip-cameras-what-was-measured)).
+- **The page against the container with video back.** The page's video playback was tried on a Mac against a
+  stand-in for `fastpipe`, not against the GPU.
+- **More than 15 minutes** of running.
 - **Podman and the Quadlet file** in `SUPERVISION.md`.
 
 ## Notes from the test machine

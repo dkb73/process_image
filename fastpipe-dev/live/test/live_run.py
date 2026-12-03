@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """(WSL) run fastpipe --live directly (no bridge) on a mix of pushed and network cameras, and report what came back.
 
-usage: live_run.py [--bin B] [--engines E] [--secs T] [--zones] [--brief] [--out results.json] SRC [SRC ...]
+usage: live_run.py [--bin B] [--engines E] [--secs T] [--zones] [--brief] [--out results.json]
+                   [--video] [--video-out PREFIX] SRC [SRC ...]
        live_run.py --compare a.json b.json [CAM_A CAM_B]
 
 One SRC per camera slot:
@@ -13,6 +14,10 @@ Add ~12 to a network camera to detach it 12 s after the pipeline is ready (rtsp:
 
 --zones   splits every camera into a left zone (1) and a right zone (2) and checks the zone of every box
 --brief   prints one line for all cameras instead of one line per camera
+--video   turns on the video relay of every network camera and checks the one-second pieces it writes: their
+          format, their rhythm, and that every frame in them carries the number of a result
+--video-out PREFIX  also writes each camera's pieces back to back to PREFIX.cam<N>.h264 / .h265 and counts the frames
+          FFmpeg decodes from it
 --out     writes every result as {camera: {frame number: [[x1,y1,x2,y2,track,zone], ...]}} for --compare
 --compare prints how well the boxes of two runs agree, frame by frame (same clip, same frame numbers)
 """
@@ -66,7 +71,8 @@ def main(argv):
     if argv and argv[0] == "--compare":
         return compare(argv[1], argv[2], *(argv[3:5] if len(argv) >= 5 else ("0", "0")))
     binp, engines, secs, zones, out, srcs = "/root/fastpipe/build/fastpipe", "/root/fastpipe/engines", 10.0, False, None, []
-    brief = False
+    brief = video = False
+    video_out = None
     it = iter(argv)
     for a in it:
         if a == "--bin":
@@ -79,6 +85,10 @@ def main(argv):
             zones = True
         elif a == "--brief":
             brief = True
+        elif a == "--video":
+            video = True
+        elif a == "--video-out":
+            video, video_out = True, next(it)
         elif a == "--out":
             out = next(it)
         else:
@@ -97,13 +107,46 @@ def main(argv):
     args = [binp, "--det", f"{engines}/det_r384_fp16.plan", "--rec", f"{engines}/{rec}",
             "--live", f"{pipes}/cam{{r}}.h264", "--live-size", "1280x720", "--live-fps", "30", "--counts", str(n),
             "--analyze-fps", "10", "--min-batch", "1", "--max-wait-ms", "0", "--recheck-s", "1", "--det-zoom", "1",
-            "--out", f"{pipes}/out", "--tag", "live"]
+            "--out", f"{pipes}/out", "--tag", "live"] + (["--live-video", pipes] if video else [])
     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             cwd=os.path.dirname(os.path.dirname(binp)))
     res = [dict() for _ in range(n)]          # per camera: frame number -> boxes
+    res_w = [dict() for _ in range(n)]        # per camera: frame number -> frame width at that time
     ms = [[] for _ in range(n)]
     t_res = [[] for _ in range(n)]            # arrival time of every result line
     events, errs = [], []
+    vid = [{"pieces": 0, "key_pieces": 0, "frames": 0, "numbered": [], "bytes": 0, "t": [], "bad": [], "codec": 0,
+            "size": None, "started": False, "written": 0, "biggest": 0} for _ in range(n)]
+
+    def piece(m):
+        v = vid[m["cam"]]
+        d = open(m["file"], "rb").read()
+        os.unlink(m["file"])
+        cam, codec, cnt, w, h, fps1000 = struct.unpack_from("<BBHHHI", d, 4)
+        ent = [struct.unpack_from("<QIB", d, 24 + 16 * i) for i in range(cnt)]
+        if d[:4] != b"FPV1" or cam != m["cam"] or cnt != m["n"] or 24 + 16 * cnt + sum(e[1] for e in ent) != len(d) \
+                or len(d) != m["bytes"] or bool(ent[0][2]) != bool(m["key"]):
+            v["bad"].append(m["file"])
+            return
+        v["pieces"] += 1
+        v["key_pieces"] += ent[0][2]
+        v["frames"] += cnt
+        v["bytes"] += len(d)
+        v["biggest"] = max(v["biggest"], cnt)
+        v["t"].append(time.time())
+        v["codec"], v["size"] = codec, (w, h, fps1000 / 1000)
+        off = 24 + 16 * cnt
+        for seq, size, key in ent:
+            v["numbered"].append(None if seq == 0xFFFFFFFFFFFFFFFF else seq)
+            au = d[off:off + size]
+            off += size
+            if au[:3] != b"\x00\x00\x01" and au[:4] != b"\x00\x00\x00\x01":
+                v["bad"].append("a frame that does not start with a start code")
+            if video_out and (v["started"] or key):          # a decoder can only start at a key frame
+                v["started"] = True
+                v["written"] += 1
+                with open(f"{video_out}.cam{cam}.{'h264' if codec == 1 else 'h265'}", "ab") as f:
+                    f.write(au)
     ready = threading.Event()
     t_ready = [0.0]
     size = [(1280, 720)] * n
@@ -120,6 +163,7 @@ def main(argv):
             if line.startswith('{"cam"'):
                 m = json.loads(line)
                 res[m["cam"]][m["seq"]] = [b[:5] + [b[7]] for b in m["b"]]
+                res_w[m["cam"]][m["seq"]] = size[m["cam"]][0]
                 t_res[m["cam"]].append(time.time())
                 if m["det"]:
                     ms[m["cam"]].append(m["ms"])
@@ -133,6 +177,8 @@ def main(argv):
                                    f'{m["w"]}x{m["h"]} {m["fps"]:g} fps {m["codec"]}' if m["state"] == "online" else m["detail"]))
                     if m["state"] == "online":
                         size[m["cam"]] = (m["w"], m["h"])
+                elif m["event"] == "video":
+                    piece(m)
 
     threading.Thread(target=rd_err, daemon=True).start()
     threading.Thread(target=rd_out, daemon=True).start()
@@ -182,6 +228,12 @@ def main(argv):
                 s, o = s.rsplit("~", 1)
                 off = float(o)
             threading.Thread(target=later, args=(delay, f"C {i} {s}"), daemon=True).start()
+            if video:
+                if video_out:
+                    for ext in ("h264", "h265"):
+                        if os.path.exists(f"{video_out}.cam{i}.{ext}"):
+                            os.unlink(f"{video_out}.cam{i}.{ext}")
+                threading.Thread(target=later, args=(delay, f"V {i} 1"), daemon=True).start()
             if off is not None:
                 threading.Thread(target=later, args=(off, f"C {i} -"), daemon=True).start()
         else:
@@ -211,9 +263,9 @@ def main(argv):
                 + f", {sum(nb) / max(1, len(nb)):.2f} boxes per frame, pipeline ms p50 {pct(ms[i], 0.5):.0f} p95 {pct(ms[i], 0.95):.0f}"
                 + (f", longest gap {max(gaps):.2f} s" if gaps else ""))
         if zones and seqs:
-            w = size[i][0]
             good = tot = 0
             for q in seqs:
+                w = res_w[i][q]             # a camera can change its frame size while it is watched
                 for b in res[i][q]:
                     cx = int(0.5 * (b[0] + b[2]))
                     if abs(cx - w / 2) < 2:
@@ -222,6 +274,35 @@ def main(argv):
                     good += b[5] == (1 if cx < w / 2 else 2)
             line += f", zone right on {good} of {tot} boxes"
         print(line)
+    for i in range(n if video else 0):
+        v = vid[i]
+        if not v["pieces"]:
+            if "rtsp" in srcs[i]:
+                print(f"  cam {i} video: no pieces")
+            continue
+        num = [q for q in v["numbered"] if q is not None]
+        gaps = [b - a for a, b in zip(v["t"], v["t"][1:])]
+        line = (f"  cam {i} video: {v['pieces']} pieces ({v['key_pieces']} start with a key frame), {v['frames']} frames, "
+                f"{v['frames'] / v['pieces']:.1f} per piece (most {v['biggest']}), {v['bytes'] / v['pieces'] / 1024:.0f} KB per piece, "
+                f"{pct(gaps, 0.5):.2f} s apart (longest {max(gaps, default=0):.2f} s), "
+                f"{len(num)} frames carry a number, {sum(1 for q in num if q in res[i])} of those have a result, "
+                f"{sum(1 for a, b in zip(num, num[1:]) if b <= a)} out of order, header says {v['size'][0]}x{v['size'][1]} "
+                f"{v['size'][2]:g} fps codec {v['codec']}, bad pieces {len(v['bad'])}")
+        if video_out and v["written"]:
+            path = f"{video_out}.cam{i}.{'h264' if v['codec'] == 1 else 'h265'}"
+            try:
+                r = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                    "stream=nb_read_frames,width,height", "-of", "csv=p=0", path],
+                                   capture_output=True, text=True, timeout=120)
+                line += f"; FFmpeg decodes {r.stdout.strip() or r.stderr.strip()[:80]} from the {v['written']} frames written"
+            except (OSError, subprocess.TimeoutExpired) as e:
+                line += f"; ffprobe: {e}"
+        print(line)
+        for b in v["bad"][:3]:
+            print("    bad:", b)
+    left = [f for f in os.listdir(pipes) if f.endswith((".fpv", ".tmp"))]
+    if video:
+        print(f"  piece files left behind: {len(left)}")
     for e in events if not brief else [e for e in events if e[2] != "online"][:6]:
         print("  event at %5.1f s: cam %d %s %s" % e)
     for e in errs[:8]:

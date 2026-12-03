@@ -91,6 +91,7 @@ static Config parse(int argc, char** argv) {
         else if (k == "--fifo-inflight") c.fifo_inflight = std::stoi(val());
         else if (k == "--zones") c.zones = std::stoi(val());
         else if (k == "--live") c.live = val();
+        else if (k == "--live-video") c.live_video = val();
         else if (k == "--det-zoom") c.det_zoom = std::min(1.0f, std::max(0.1f, std::stof(val())));
         else if (k == "--live-fps") c.live_fps = std::stod(val());
         else if (k == "--live-size") {
