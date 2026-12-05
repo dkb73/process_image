@@ -1,0 +1,68 @@
+# PostgreSQL for the recorder, on this machine's loopback address only, and a dump of it once a day.
+#
+#   docker compose -f fastpipe-dev/recorder/docker-compose.yml up -d
+#
+# Settings (in the shell or in a .env file beside this file):
+#   REC_DB_PASSWORD  password of the `postgres` user. The default is for a developer's machine: set your own on site
+#   REC_DB_PUBLISH   host address and port, default 127.0.0.1:5432
+#   TZ_SITE          time zone the views count days in, default UTC (for example Asia/Kolkata)
+#   REC_BACKUP_DIR   host folder the daily dumps go to, default ./backups beside this file. Put it on another disk
+#   REC_BACKUP_KEEP  days a dump is kept, default 14
+#
+# Restore a dump into an empty database:
+#   docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
+#     pg_restore --no-owner -d <database> /backups/fastpipe-<date>.dump
+name: fastpipe-recorder
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    command: ["postgres", "-c", "timezone=${TZ_SITE:-UTC}"]
+    ports:
+      - "${REC_DB_PUBLISH:-127.0.0.1:5432}:5432"
+    environment:
+      POSTGRES_DB: fastpipe
+      POSTGRES_PASSWORD: ${REC_DB_PASSWORD:-postgres}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "fastpipe"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # One dump when it starts and one every 24 hours after that. A dump that fails is said in `docker logs` and
+  # tried again an hour later; older dumps are deleted only after a good one. The dump is written under a .part
+  # name first, so a file named .dump is always a whole one.
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${REC_DB_PASSWORD:-postgres}
+      PGDATABASE: fastpipe
+      KEEP_DAYS: ${REC_BACKUP_KEEP:-14}
+    volumes:
+      - ${REC_BACKUP_DIR:-./backups}:/backups
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          f=/backups/fastpipe-$$(date +%F).dump
+          if pg_dump -Fc -f "$$f.part" && mv "$$f.part" "$$f"; then
+            echo "backup: wrote $$f"
+            find /backups -name 'fastpipe-*.dump' -mtime +"$$KEEP_DAYS" -delete
+            sleep 86400
+          else
+            echo "backup: FAILED, trying again in an hour" >&2
+            sleep 3600
+          fi
+        done
+
+volumes:
+  pgdata:

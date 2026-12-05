@@ -12,7 +12,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | Folder | Content |
 |---|---|
 | [`fastpipe/`](fastpipe/) | The pipeline and what it needs to run: sources, build file, setup scripts. Nothing else |
-| [`fastpipe-dev/`](fastpipe-dev/) | Everything else: the service and its camera page (`live/`), the Docker files (`deploy/`), the model comparison (`benchmarks/`), measuring and checking scripts (`tools/`) |
+| [`fastpipe-dev/`](fastpipe-dev/) | Everything else: the service and its camera page (`live/`), the Docker files (`deploy/`), the recorder that keeps who was where in PostgreSQL (`recorder/`), the model comparison (`benchmarks/`), measuring and checking scripts (`tools/`) |
 | [`docs/`](docs/) | Every document |
 
 ## Documents
@@ -23,6 +23,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | [architecture.md](docs/architecture.md) | Design of the pipeline and its CUDA kernels |
 | [service.md](docs/service.md) | The camera service and its test page: how to run it, settings, limits, what was measured |
 | [api.md](docs/api.md) | The service's endpoints and data formats, health probes included |
+| [recorder.md](docs/recorder.md) | Keep who was where in PostgreSQL: tables, views, how to run it, limits |
 | [docker.md](docs/docker.md) | Run the service in a container; what was and was not tested |
 | [supervision.md](docs/supervision.md) | Ways to get an unhealthy container restarted, and monitoring |
 | [model-results.md](docs/model-results.md) | Comparison of 17 detectors and 14 recognisers, and the recogniser choice |

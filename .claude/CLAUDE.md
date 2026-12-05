@@ -8,7 +8,7 @@ it was built from are in `.claude/memory/`.
 | Path | Content |
 |---|---|
 | `fastpipe/` | The GPU-resident pipeline (C++17, CUDA, TensorRT). Main code only: `src/`, `CMakeLists.txt`, `setup/` |
-| `fastpipe-dev/` | Everything else: the service bridge and camera page (`live/`), the Docker files and health check (`deploy/`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
+| `fastpipe-dev/` | Everything else: the service bridge and camera page (`live/`), the Docker files and health check (`deploy/`), the recorder, database migrations and backup for PostgreSQL (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
 | `docs/` | Every document. The root `README.md` lists them |
 
 The original Triton-based pipeline (`src/`, `client/`, `proto/`, its documents, sample photos and clips) was removed
