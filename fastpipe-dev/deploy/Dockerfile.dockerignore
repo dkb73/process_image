@@ -8,8 +8,9 @@
 !fastpipe/CMakeLists.txt
 !fastpipe/src
 !fastpipe/setup/build_engines.sh
-!fastpipe-dev/live/bridge.py
-!fastpipe-dev/live/presence.py
-!fastpipe-dev/live/index.html
+!fastpipe/service/bridge.py
+!fastpipe/service/presence.py
+!fastpipe/service/faces.py
+!fastpipe/service/index.html
 !fastpipe-dev/deploy/entrypoint.sh
 !fastpipe-dev/deploy/healthcheck.py

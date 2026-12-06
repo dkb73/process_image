@@ -26,7 +26,7 @@ In `fastpipe-dev/deploy/`:
 | `.gitignore` | Keeps your own `.env` out of git |
 
 The image packages the pipeline in `fastpipe/` ([pipeline.md](pipeline.md)) and the bridge and its page in
-`fastpipe-dev/live/` ([service.md](service.md)). What to run the container under so that it is restarted when it is
+`fastpipe/service/` ([service.md](service.md)). What to run the container under so that it is restarted when it is
 unhealthy, and how to monitor it, is in [supervision.md](supervision.md).
 
 ## What the host needs
@@ -319,8 +319,10 @@ client rounds it to the other side; this was not verified.
 - **The page against the container with video back.** The page's video playback was tried on a Mac against a
   stand-in for `fastpipe`, not against the GPU.
 - **More than 15 minutes** of running.
+- **The image since 6 December 2026.** The service moved to `fastpipe/service/`: the Dockerfile, its ignore file
+  and `entrypoint.sh` name the new paths (in the image: `/opt/fastpipe/service/bridge.py`). No image was built
+  since, so the image of 3 December is the last one known to work, and it holds the older `fastpipe` and bridge.
 - **Stored faces (`FP_DB`).** The image has no `psycopg`, so the service does not start in it with `FP_DB` set.
-  The image built on 3 December 2026 also holds a `fastpipe` from before that change; build it again first.
 - **Podman and the Quadlet file** in [supervision.md](supervision.md).
 
 ## Notes from the test machine

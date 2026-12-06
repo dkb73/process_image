@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for recorder.py and the migrations against a real PostgreSQL, with made-up presence records: no GPU, no
+"""Tests for fastpipe/recorder (recorder.py and the migrations) against a real PostgreSQL, with made-up presence records: no GPU, no
 bridge.
 
 Each test works in a schema of its own (test_<number>) and drops it at the end, so the database's own tables are
@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "fastpipe", "recorder"))
 import migrate  # noqa: E402
 import recorder  # noqa: E402
 

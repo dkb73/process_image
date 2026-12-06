@@ -9,7 +9,7 @@ this, the bridge writes each face fastpipe stores to the database, and gives eve
 time it starts:
 
     enrol      fastpipe's "enrolled" event carries the row and the picture it was made from
-               -> save()   people + face_templates (migrations 001 and 002 of fastpipe-dev/recorder)
+               -> save()   people + face_templates (migrations 001 and 002 of fastpipe/recorder)
     start      rows()      -> the bridge sends one control line "G <label> <row>" per face, and the names
     forget     forget()    the row is deleted; the bridge sends "G <label> -"
 
@@ -52,7 +52,7 @@ class Faces:
               "ready"       the stored faces are loaded and new ones are written
               "no key"      FP_FACE_KEY is not set: nothing is stored or loaded
               "wrong key"   the key does not open the stored faces: nothing is stored or loaded
-              "old tables"  the database lacks migration 002: run fastpipe-dev/recorder/migrate.py"""
+              "old tables"  the database lacks migration 002: run fastpipe/recorder/migrate.py"""
 
     def __init__(self, dsn, key, model, log, on_loaded=None, retry_s=5.0):
         self.dsn, self.key, self.model, self.log = dsn, key, model, log
@@ -131,7 +131,7 @@ class Faces:
             except Exception as e:      # the database is away, or lacks the tables: say so once, try again
                 if isinstance(e, (psycopg.errors.UndefinedColumn, psycopg.errors.UndefinedTable,
                                   psycopg.errors.UndefinedFunction, LookupError)):
-                    self.state, self.detail = "old tables", "run fastpipe-dev/recorder/migrate.py on this database"
+                    self.state, self.detail = "old tables", "run fastpipe/recorder/migrate.py on this database"
                 elif job is not None and conn is not None and not isinstance(
                         e, (psycopg.OperationalError, psycopg.InterfaceError)):
                     # the database answered and refused this one write: waiting will not change that

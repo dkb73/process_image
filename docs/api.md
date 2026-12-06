@@ -12,7 +12,7 @@ The cameras are either named by the client that starts a session, or listed in a
 starts (`FP_CAMERAS`); it then keeps them running by itself, with or without a client. With `FP_CAMERAS_EDIT` a
 client may add cameras to that file and remove them.
 
-The service is `fastpipe-dev/live/bridge.py` with the `fastpipe` pipeline behind it. It listens on port 8765.
+The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind it. It listens on port 8765.
 
 ## Endpoints at a glance
 
@@ -387,7 +387,7 @@ Without this, a stored face is lost when the pipeline stops. With `FP_DB` set to
 
 | Setting | Meaning |
 |---|---|
-| `FP_DB` | The database, for example `postgresql://service:...@127.0.0.1:5432/fastpipe`. Needs the Python package `psycopg` (version 3) and migration `002_faces.sql` (`fastpipe-dev/recorder/migrate.py`). A login in the role `fp_service` is enough |
+| `FP_DB` | The database, for example `postgresql://service:...@127.0.0.1:5432/fastpipe`. Needs the Python package `psycopg` (version 3) and migration `002_faces.sql` (`fastpipe/recorder/migrate.py`). A login in the role `fp_service` is enough |
 | `FP_FACE_KEY` | The secret the faces are encrypted with in the database. Without it nothing is stored or loaded. Keep it: a face stored under another key cannot be opened |
 
 - **What is stored:** for each `enroll` that has a `name`, the embedding the pipeline compares with (512 numbers)

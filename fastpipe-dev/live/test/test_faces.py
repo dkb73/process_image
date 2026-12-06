@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the faces bridge.py keeps (../faces.py and the bridge's side of it), with fake_fastpipe.py in place of
+"""Tests for the faces bridge.py keeps (fastpipe/service/faces.py and the bridge's side of it), with fake_fastpipe.py in place of
 the pipeline: no GPU, no camera.
 
 NoDatabase runs anywhere (standard library only). The other classes need psycopg 3 and a PostgreSQL they may make
@@ -8,7 +8,7 @@ schemas in, and are skipped without them:
     FP_TEST_DB=postgresql://postgres:postgres@127.0.0.1:5432/fastpipe python3 test_faces.py
 
 Each of those tests works in a schema of its own (faces_<number>_<k>) and drops it at the end. The roles of
-fastpipe-dev/recorder/migrations belong to the whole server and stay. Connect as a superuser.
+fastpipe/recorder/migrations belong to the whole server and stay. Connect as a superuser.
 
 Not covered here: the real pipeline (that a row given back with G matches the same face again), a database that
 answers only after the pipeline is ready, a database on another machine.
@@ -25,7 +25,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, "..", "..", "recorder"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "fastpipe", "recorder"))      # migrate.py
 import fake_fastpipe as fake  # noqa: E402
 from test_bridge import GATE, LOBBY, Bridge, event, result, until  # noqa: E402
 

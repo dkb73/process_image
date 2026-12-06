@@ -12,7 +12,7 @@ export FP_ENGINES=${FP_ENGINES:-$FP_HOME/engines}
 export FP_REC=${FP_REC:-rec_edgeface_s_fp16.plan}
 FP_MODELS=${FP_MODELS:-/models}
 BUILD_SCRIPT=${FP_BUILD_SCRIPT:-$FP_HOME/setup/build_engines.sh}
-BRIDGE=${FP_BRIDGE:-/opt/fastpipe-dev/live/bridge.py}
+BRIDGE=${FP_BRIDGE:-/opt/fastpipe/service/bridge.py}
 
 say() { echo "[entrypoint] $*" >&2; }
 

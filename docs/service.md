@@ -6,7 +6,7 @@ and returns the faces, track IDs, names and zones for every frame, plus a per-se
 (`FP_CAMERAS`) it keeps the cameras running with nobody connected. `index.html` is a page for trying it: it shows
 each camera with its boxes and lets you draw zones. With a database (`FP_DB`) the faces you name are kept in
 PostgreSQL and loaded into the pipeline each time it starts. Every endpoint and data format is in
-[api.md](api.md). The files are in `fastpipe-dev/live/`.
+[api.md](api.md). The service is in `fastpipe/service/`; its start scripts and tests are in `fastpipe-dev/live/`.
 
 Tested with recorded clips only, never with a real camera; what was measured is at the end of this page.
 
@@ -117,7 +117,8 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 
 ## Files
 
-In `fastpipe-dev/live/`:
+`bridge.py`, `presence.py`, `faces.py` and `index.html` are in `fastpipe/service/` (moved there on 6 December
+2026). The others are in `fastpipe-dev/live/`:
 
 | File | Runs on | Purpose |
 |---|---|---|
@@ -342,6 +343,9 @@ longer than 15 minutes was made.
   a Mac; on the GPU the commands were sent by a script. `FP_CAMERAS_EDIT` was not run in the container, and not
   with two clients changing the list at once on the GPU, nor with more than three cameras.
 - A run of hours, and more than one viewer taking video at once on the GPU.
+- `start.sh` and `wsl_run.sh` since the service moved to `fastpipe/service/`: they copy to and start from the
+  new folder (`E:\bench\fastpipe\service` on the laptop), and the laptop was not reachable to try it. The tests
+  and the T4 run were repeated from the new folders.
 - Stored faces (`FP_DB`): more than one face, a database on another machine or under TLS, a database that goes
   away while the real pipeline runs (tried with the stand-in pipeline only), the container (its image has no
   `psycopg`), the test laptop's GPU, and the page.

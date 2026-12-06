@@ -103,7 +103,7 @@ class Service:
     def __init__(self, env, port, log):
         self.port = port
         self.out = open(log, "ab")
-        self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "bridge.py")], env=env,
+        self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "..", "..", "fastpipe", "service", "bridge.py")], env=env,
                                      stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT)
         t_end = time.monotonic() + 30
         while time.monotonic() < t_end:

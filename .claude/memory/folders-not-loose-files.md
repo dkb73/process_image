@@ -1,6 +1,6 @@
 ---
 name: folders-not-loose-files
-description: "Repo has three folders only: docs/, fastpipe/ (main code), fastpipe-dev/ (everything else, grouped by purpose)"
+description: "Repo has three folders only: docs/, fastpipe/ (main code: pipeline, service, recorder), fastpipe-dev/ (everything else, grouped by purpose)"
 metadata:
   type: feedback
 ---
@@ -32,6 +32,11 @@ for everything else, and to remove documentation that does not belong. Asked wha
 pipeline at the repo root, the user chose to remove it from `main` (with its sample face photos and clips, its build
 diary and its root notes); it stays in git history up to commit `6738c76`. On the laptop the Docker files are now also at
 `E:\bench\fastpipe-dev\deploy`; the old copy at `E:\bench\fastpipe-deploy` was left in place.
+
+On 2026-12-06 the user asked for "what is working" to be moved to the fastpipe main code, and chose "service +
+recorder": `fastpipe/service/` now holds `bridge.py`, `presence.py`, `faces.py` and `index.html`, and
+`fastpipe/recorder/` holds `recorder.py`, `migrate.py`, `migrations/` and `requirements.txt`. Tests, start scripts,
+Docker files and tools stay in `fastpipe-dev/`. So `fastpipe/` is the code that runs on site, not only the pipeline.
 
 See [[github-publishing]]. My interpretation: this applies to anything I create here, not only to what is pushed to
 GitHub; keeping `setup/` inside the main folder was my call (the pipeline cannot be built without it).
