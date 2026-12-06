@@ -22,8 +22,8 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | [pipeline.md](docs/pipeline.md) | Build and run the pipeline; measured capacity; models and their licences |
 | [architecture.md](docs/architecture.md) | Design of the pipeline and its CUDA kernels |
 | [service.md](docs/service.md) | The camera service and its test page: how to run it, settings, limits, what was measured |
-| [api.md](docs/api.md) | The service's endpoints and data formats, health probes included |
-| [recorder.md](docs/recorder.md) | Keep who was where in PostgreSQL: tables, views, how to run it, limits |
+| [api.md](docs/api.md) | The service's endpoints and data formats, health probes and stored faces included |
+| [recorder.md](docs/recorder.md) | Keep who was where in PostgreSQL, and the faces the service knows: tables, views, roles, how to run it, limits |
 | [docker.md](docs/docker.md) | Run the service in a container; what was and was not tested |
 | [supervision.md](docs/supervision.md) | Ways to get an unhealthy container restarted, and monitoring |
 | [model-results.md](docs/model-results.md) | Comparison of 17 detectors and 14 recognisers, and the recogniser choice |

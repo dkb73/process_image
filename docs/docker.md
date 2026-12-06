@@ -31,8 +31,9 @@ unhealthy, and how to monitor it, is in [supervision.md](supervision.md).
 
 ## What the host needs
 
-- An x86-64 Linux machine with an NVIDIA GPU of the RTX 30 series or newer. `fastpipe` is compiled for compute
-  capability 8.6 (`CMAKE_CUDA_ARCHITECTURES 86`), so it does not run on older GPUs.
+- An x86-64 Linux machine with an NVIDIA GPU of the RTX 30 series or a Tesla T4. `fastpipe` is compiled for compute
+  capabilities 8.6 and 7.5 (`CMAKE_CUDA_ARCHITECTURES 75;86`). The image was built and run only on an RTX 3060; on
+  a T4 the pipeline ran without Docker ([pipeline.md](pipeline.md#on-a-tesla-t4-in-the-cloud)).
 - An NVIDIA driver that supports CUDA 12.6.
 - Docker Engine and the NVIDIA Container Toolkit. Docker Compose is optional; the `docker run` line below does the
   same.
@@ -318,6 +319,8 @@ client rounds it to the other side; this was not verified.
 - **The page against the container with video back.** The page's video playback was tried on a Mac against a
   stand-in for `fastpipe`, not against the GPU.
 - **More than 15 minutes** of running.
+- **Stored faces (`FP_DB`).** The image has no `psycopg`, so the service does not start in it with `FP_DB` set.
+  The image built on 3 December 2026 also holds a `fastpipe` from before that change; build it again first.
 - **Podman and the Quadlet file** in [supervision.md](supervision.md).
 
 ## Notes from the test machine

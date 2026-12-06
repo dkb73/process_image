@@ -417,10 +417,10 @@ __global__ void gather_rows_kernel(const TickDesc* __restrict__ td, TrackOut out
 }
 
 // Enrolment: one block. Finds the accepted recognition of (cam, tid) in this tick, L2-normalises its embedding into
-// gallery row `label`, and names the track straight away.
+// gallery row `label`, and names the track straight away. The row and the picture it was made from also go to `out`.
 __global__ void enroll_kernel(const PoolMeta* __restrict__ meta, const int* __restrict__ count, int maxn,
-                              const __half* __restrict__ emb, TrackTable tt, int cam, unsigned tid, __half* gallery,
-                              int label, int* done) {
+                              const __half* __restrict__ emb, const __half* __restrict__ rec_in, TrackTable tt,
+                              int cam, unsigned tid, __half* gallery, int label, int* done, unsigned char* out) {
     __shared__ int s_k;
     __shared__ float s_sum[256];
     if (threadIdx.x == 0) s_k = -1;
@@ -444,8 +444,20 @@ __global__ void enroll_kernel(const PoolMeta* __restrict__ meta, const int* __re
         __syncthreads();
     }
     const float inv = rsqrtf(fmaxf(s_sum[0], 1e-12f));
-    for (int i = threadIdx.x; i < EMB; i += blockDim.x)
-        gallery[(size_t)label * EMB + i] = __float2half(__half2float(emb[(size_t)k * EMB + i]) * inv);
+    __half* out_row = reinterpret_cast<__half*>(out);
+    for (int i = threadIdx.x; i < EMB; i += blockDim.x) {
+        const __half v = __float2half(__half2float(emb[(size_t)k * EMB + i]) * inv);
+        gallery[(size_t)label * EMB + i] = v;
+        out_row[i] = v;
+    }
+    // the recogniser's input for this face: planes R, G, B of (value - 127.5) / 127.5 (crop_one in kernels.cu)
+    const __half* src = rec_in + (size_t)k * 3 * REC * REC;
+    unsigned char* pic = out + EMB * sizeof(__half);
+    for (int p = threadIdx.x; p < REC * REC; p += blockDim.x)
+        for (int ch = 0; ch < 3; ++ch) {
+            const float v = __half2float(src[ch * REC * REC + p]) * 127.5f + 127.5f;
+            pic[p * 3 + ch] = (unsigned char)fminf(fmaxf(v + 0.5f, 0.f), 255.f);
+        }
     if (threadIdx.x == 0) {
         const int g = meta[k].cam * TRK + meta[k].slot;
         tt.known[g] = 1;
@@ -541,9 +553,10 @@ void launch_gather_rows(const TickDesc* d, int B, TrackOut out, LiveBox* dst, cu
     gather_rows_kernel<<<B, 256, 0, s>>>(d, out, dst);
 }
 
-void launch_enroll(const PoolMeta* meta, const int* count, int maxn, const __half* emb, TrackTable tt, int cam,
-                   unsigned tid, __half* gallery, int label, int* done, cudaStream_t s) {
-    enroll_kernel<<<1, 256, 0, s>>>(meta, count, maxn, emb, tt, cam, tid, gallery, label, done);
+void launch_enroll(const PoolMeta* meta, const int* count, int maxn, const __half* emb, const __half* rec_in,
+                   TrackTable tt, int cam, unsigned tid, __half* gallery, int label, int* done, unsigned char* out,
+                   cudaStream_t s) {
+    enroll_kernel<<<1, 256, 0, s>>>(meta, count, maxn, emb, rec_in, tt, cam, tid, gallery, label, done, out);
 }
 
 void launch_assign_slots(const TickDesc* d, TrackTable tt, CropPool cp, TrackOut out, cudaStream_t s) {

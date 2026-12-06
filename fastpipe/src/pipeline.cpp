@@ -78,6 +78,7 @@ Pipeline::Pipeline(const Config& cfg, TrtEngine& det, TrtEngine& rec, const __ha
             if (!cfg_.live.empty()) {
                 CK(cudaHostAlloc(reinterpret_cast<void**>(&c->live_h), sizeof(LiveBox) * MAX_DET_B * LIVE_ROWS * TRK, cudaHostAllocDefault));
                 CK(cudaHostAlloc(reinterpret_cast<void**>(&c->enroll_h), sizeof(int), cudaHostAllocDefault));
+                CK(cudaHostAlloc(reinterpret_cast<void**>(&c->enroll_out_h), ENROLL_OUT, cudaHostAllocDefault));
                 if (std::getenv("FP_LIVE_DEBUG"))
                     CK(cudaHostAlloc(reinterpret_cast<void**>(&c->dbg_h), sizeof(FrameDets), cudaHostAllocDefault));
             }
@@ -207,6 +208,7 @@ void Pipeline::alloc_unified() {
     if (!cfg_.live.empty()) {
         dm(u_.live, sizeof(LiveBox) * MAX_DET_B * LIVE_ROWS * TRK);
         dm(u_.enroll_done, sizeof(int));
+        dm(u_.enroll_out, ENROLL_OUT);
     }
     if (cfg_.uni_split) {
         // graph A per frames bucket (detector .. K5b at the largest cap), graph B per recogniser size (every 4)
@@ -392,21 +394,68 @@ void Pipeline::live_tail(DetCtx* c) {
     c->enroll_label = -1;
     Enroll e{};
     bool have = false;
+    std::deque<GalleryRow> rows;
     {
         std::lock_guard<std::mutex> g(enroll_m_);
         if (!enroll_q_.empty()) { e = enroll_q_.front(); have = true; }
+        rows.swap(gallery_q_);
     }
+    // Faces given from outside go into the gallery here, on the ticks' own stream: between two ticks, so no tick
+    // matches against half a row. (The copy of pageable memory is staged before the call returns.)
+    for (const GalleryRow& r : rows)
+        CK(cudaMemcpyAsync(const_cast<__half*>(gallery_) + (size_t)r.label * EMB, r.row.data(), EMB * sizeof(__half),
+                           cudaMemcpyHostToDevice, det_s_));
     if (!have) return;
     CK(cudaMemsetAsync(u_.enroll_done, 0, sizeof(int), det_s_));
-    launch_enroll(u_.meta, &u_.stats->count, c->R, u_.emb, tt_, e.cam, e.tid, const_cast<__half*>(gallery_), e.label,
-                  u_.enroll_done, det_s_);
+    launch_enroll(u_.meta, &u_.stats->count, c->R, u_.emb, u_.rec_in, tt_, e.cam, e.tid, const_cast<__half*>(gallery_),
+                  e.label, u_.enroll_done, u_.enroll_out, det_s_);
     CK(cudaMemcpyAsync(c->enroll_h, u_.enroll_done, sizeof(int), cudaMemcpyDeviceToHost, det_s_));
+    CK(cudaMemcpyAsync(c->enroll_out_h, u_.enroll_out, ENROLL_OUT, cudaMemcpyDeviceToHost, det_s_));
     c->enroll_label = e.label;
 }
 
 static void put_line(const std::string& s) {
     std::fwrite(s.data(), 1, s.size(), stdout);
     std::fflush(stdout);
+}
+
+// Base64 (RFC 4648, with padding): how a stored face travels on the result and control lines.
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static std::string b64_encode(const unsigned char* p, size_t n) {
+    std::string o;
+    o.reserve((n + 2) / 3 * 4);
+    for (size_t i = 0; i < n; i += 3) {
+        const unsigned v = (unsigned)p[i] << 16 | (i + 1 < n ? (unsigned)p[i + 1] << 8 : 0u) | (i + 2 < n ? (unsigned)p[i + 2] : 0u);
+        o += B64[v >> 18];
+        o += B64[(v >> 12) & 63];
+        o += i + 1 < n ? B64[(v >> 6) & 63] : '=';
+        o += i + 2 < n ? B64[v & 63] : '=';
+    }
+    return o;
+}
+// False when `s` is not Base64 of exactly `n` bytes.
+static bool b64_decode(const std::string& s, unsigned char* out, size_t n) {
+    if (s.size() != (n + 2) / 3 * 4) return false;
+    size_t got = 0;
+    unsigned v = 0;
+    int bits = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (ch == '=') {
+            if (i + 2 < s.size() || (i + 2 == s.size() && s[i + 1] != '=')) return false;
+            continue;
+        }
+        const char* at = static_cast<const char*>(std::memchr(B64, ch, 64));
+        if (!at || (i > 0 && s[i - 1] == '=')) return false;
+        v = v << 6 | (unsigned)(at - B64);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (got == n) return false;
+            out[got++] = (unsigned char)(v >> bits);
+        }
+    }
+    return got == n;
 }
 
 // One JSON line per delivered frame: {"cam","seq","ms","det","b":[[x1,y1,x2,y2,track,known,label,zone],...]}
@@ -454,8 +503,15 @@ void Pipeline::emit_live(DetCtx* c, double now) {
         if (!enroll_q_.empty()) {
             const Enroll e = enroll_q_.front();
             if (c->enroll_label == e.label && *c->enroll_h == 1) {
-                std::snprintf(buf, sizeof(buf), "{\"event\":\"enrolled\",\"cam\":%d,\"track\":%u,\"label\":%d}\n", e.cam, e.tid, e.label);
+                // with what was stored, so that the service can keep the face and give it back after a restart:
+                // "emb" is the gallery row (EMB half floats), "img" the picture it was made from (RGB bytes)
+                std::snprintf(buf, sizeof(buf), "{\"event\":\"enrolled\",\"cam\":%d,\"track\":%u,\"label\":%d,\"img_w\":%d,"
+                              "\"img_h\":%d,\"emb\":\"", e.cam, e.tid, e.label, REC, REC);
                 out += buf;
+                out += b64_encode(c->enroll_out_h, EMB * 2);
+                out += "\",\"img\":\"";
+                out += b64_encode(c->enroll_out_h + EMB * 2, (size_t)REC * REC * 3);
+                out += "\"}\n";
                 enroll_q_.pop_front();
             } else if (now - e.t_req > 8.0) {
                 std::snprintf(buf, sizeof(buf), "{\"event\":\"enroll_failed\",\"cam\":%d,\"track\":%u,\"label\":%d}\n", e.cam, e.tid, e.label);
@@ -593,6 +649,8 @@ void Pipeline::run_live(int n) {
     // control lines on stdin:
     //   Z <cam> <zones> { <label> <points> x y x y ... }     replace the camera's zones (coordinates 0..1)
     //   E <cam> <track> <label>                              store this track's face as gallery row <label>
+    //   G <label> <base64 of the row>                        a face kept from an earlier run: gallery row <label>
+    //   G <label> -                                          no face in gallery row <label> any more
     //   C <cam> <url>                                        read this camera from a network address (rtsp://...)
     //   C <cam> -                                            back to the camera's pipe
     //   V <cam> <0|1>                                        that camera's video pieces off or on (--live-video)
@@ -635,6 +693,24 @@ void Pipeline::run_live(int n) {
                 std::lock_guard<std::mutex> g(enroll_m_);
                 enroll_q_.push_back(Enroll{cam, tid, label, now_s()});
             }
+        } else if (cmd == "G") {
+            // The row is what an "enrolled" event carried as "emb": already of length 1, as the matching expects.
+            // A row of zeros scores 0 against every face, which is below any match threshold.
+            int label = -1;
+            std::string b;
+            is >> label >> b;
+            GalleryRow r{label, std::vector<__half>(EMB)};
+            std::memset(static_cast<void*>(r.row.data()), 0, EMB * sizeof(__half));
+            const bool ok = is && label >= 0 && label < G_ &&
+                            (b == "-" || b64_decode(b, reinterpret_cast<unsigned char*>(r.row.data()), EMB * sizeof(__half)));
+            if (ok) {
+                std::lock_guard<std::mutex> g(enroll_m_);
+                gallery_q_.push_back(std::move(r));
+            }
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "{\"event\":\"face\",\"label\":%d,\"ok\":%s,\"empty\":%s}\n", label,
+                          ok ? "true" : "false", b == "-" ? "true" : "false");
+            put_line(buf);
         }
     }
     run_ = false;

@@ -17,6 +17,16 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 }
+
+// FFmpeg 5 (libavformat 59) made the codec pointer of av_find_best_stream const and gave the RTSP socket timeout
+// the name "timeout". Before that it is "stimeout", and "timeout" means: wait for the camera to connect to us.
+#if LIBAVFORMAT_VERSION_MAJOR >= 59
+typedef const AVCodec* FoundCodec;
+#define FP_RTSP_TIMEOUT "timeout"
+#else
+typedef AVCodec* FoundCodec;
+#define FP_RTSP_TIMEOUT "stimeout"
+#endif
 #include <cuda.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -160,7 +170,7 @@ static enum AVPixelFormat pick_cuda(AVCodecContext*, const enum AVPixelFormat* f
 VideoDecoder::VideoDecoder(const std::string& path, AVBufferRef* hw) {
     if (avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr) < 0) throw std::runtime_error("open " + path);
     if (avformat_find_stream_info(fmt_, nullptr) < 0) throw std::runtime_error("stream info " + path);
-    const AVCodec* codec = nullptr;
+    FoundCodec codec = nullptr;
     stream_ = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     if (stream_ < 0) throw std::runtime_error("no video stream " + path);
     AVStream* st = fmt_->streams[stream_];
@@ -261,7 +271,7 @@ bool VideoDecoder::net_open() {
     AVDictionary* o = nullptr;
     const char* tr = std::getenv("FP_RTSP_TRANSPORT");            // tcp (default) or udp
     av_dict_set(&o, "rtsp_transport", tr && *tr ? tr : "tcp", 0);
-    av_dict_set(&o, "timeout", "5000000", 0);                     // socket timeout, microseconds
+    av_dict_set(&o, FP_RTSP_TIMEOUT, "5000000", 0);                     // socket timeout, microseconds
     av_dict_set(&o, "allowed_media_types", "video", 0);
     av_dict_set(&o, "analyzeduration", "1000000", 0);             // at most 1 s of stream to learn the frame rate
     av_dict_set(&o, "probesize", "2000000", 0);
@@ -275,7 +285,7 @@ bool VideoDecoder::net_open() {
     io_deadline_ = now_s() + 10.0;
     if ((r = avformat_find_stream_info(fmt_, nullptr)) < 0)
         return fail(r == AVERROR_EXIT ? "connected, but no video within 10 s" : "no stream information: " + av_err(r));
-    const AVCodec* codec = nullptr;
+    FoundCodec codec = nullptr;
     stream_ = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
     if (stream_ < 0 || !codec) return fail("no video stream this build can decode");
     AVStream* st = fmt_->streams[stream_];

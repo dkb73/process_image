@@ -86,6 +86,7 @@ class Presence:
         self._cams = {}             # camera slot -> CamID
         self._zones = {}            # camera slot -> sorted tuple of zone ids
         self._names = {}            # gallery row -> name
+        self._gone = set()          # gallery rows that hold nobody any more (drop)
         self._open = {}             # second -> {camera slot: _CamSecond}: the seconds not finished yet
         self._hist = deque()        # (second, Time_stamp, rows) of the finished seconds, oldest first
         self._closed = _NEVER       # every second that starts before this one is finished. It never goes back
@@ -200,6 +201,20 @@ class Presence:
                 self._names.pop(label, None)
             else:
                 self._names[label] = str(name)
+                self._gone.discard(label)
+
+    def drop(self, label, gone=True):
+        """Gallery row `label` holds nobody any more: a track that still carries it counts as a face with no name,
+        and the row's name is dropped. gone=False: a face was stored in the row again. Applies to the seconds that
+        finish from now on."""
+        label = int(label)
+        with self._lock:
+            self._roll(self._clock())
+            if gone:
+                self._names.pop(label, None)
+                self._gone.add(label)
+            else:
+                self._gone.discard(label)
 
     def reset(self):
         """Forget everything: the records, and the camera ids, zones and names that were set."""
@@ -264,7 +279,7 @@ class Presence:
     def _finish(self, cams):
         """The rows (CamID, ZoneID, Users, Unknown) of one second, by camera slot and then by zone."""
         rows = []
-        names = self._names
+        names, gone = self._names, self._gone
         for cam in sorted(cams):
             cs = cams[cam]
             need = self.min_frames if cs.frames >= self.min_frames else 1
@@ -276,10 +291,10 @@ class Presence:
                 z = seen.get(zone)
                 if z is None:
                     z = seen[zone] = [set(), 0]
-                if tr[3] is None:
+                label = None if tr[3] is None else _top(tr[3])
+                if label is None or label in gone:
                     z[1] += 1
                 else:
-                    label = _top(tr[3])
                     z[0].add(names.get(label) or "user_%d" % label)
             zones = set(cs.zones)
             zones.update(seen)                  # a zone somebody is in gets a record, defined or not

@@ -3,13 +3,21 @@
 `fastpipe-dev/recorder/recorder.py` reads the service's `GET /presence` every 2 seconds and writes one row per stay
 into PostgreSQL. With it, "where was this person today" and "who came in through the gate" are SQL queries, and the
 answers survive a restart of the service. The same folder holds the tables the dashboard will need (people, face
-templates, cameras, users, recordings), an audit log kept by the database itself, two database roles and a daily
+templates, cameras, users, recordings), an audit log kept by the database itself, three database roles and a daily
 backup.
+
+The service uses the same database for the faces it knows: with `FP_DB` and `FP_FACE_KEY` it writes each named
+face into `face_templates` and loads them all into the pipeline when it starts
+([api.md](api.md#faces-kept-in-a-database-fp_db)). The name given with `enroll` is the person's `employee_id`, so
+the recorder's stays and the stored face belong to the same row of `people`.
 
 **Tested** on a Mac with PostgreSQL 17 in Docker: 17 tests against made-up presence records; one run of the service
 with the stand-in pipeline (two cameras, one named face), the recorder logged in with the recorder's role only; one
-backup restored into an empty database. **Not tested:** the real pipeline, a real camera, more than a minute of
-running, the database on another machine, a restore on another server, a time zone other than UTC.
+backup restored into an empty database. On 6 December 2026, on a Tesla T4 in the cloud with PostgreSQL 14: the
+17 tests, and the recorder beside the real pipeline and the service's stored faces for two minutes (one stand-in
+camera, one named person: 4 stays, on the person row the service had made). **Not tested:** a real camera, more
+than two minutes of running, the database on another machine, a restore on another server, a time zone other
+than UTC.
 
 ## Run it
 
@@ -39,11 +47,13 @@ a login of its own:
 ```sql
 CREATE ROLE recorder  LOGIN PASSWORD '...' IN ROLE fp_recorder;
 CREATE ROLE dashboard LOGIN PASSWORD '...' IN ROLE fp_app;
+CREATE ROLE service   LOGIN PASSWORD '...' IN ROLE fp_service;
 ```
 
 | Role | May |
 |---|---|
 | `fp_recorder` | Add people and cameras it has not seen; write stays, unknown visits and camera states. No templates, no users, no deleting |
+| `fp_service` | The service (`FP_DB`): add a person it has no row for; read, add and delete face templates. Nothing else |
 | `fp_app` | Read everything; edit people, templates, zones, cameras, users and recordings; acknowledge alerts; delete stays. It can read the audit log and not change it |
 
 ## What the recorder writes
@@ -64,10 +74,10 @@ cameras. `region` is the pipeline's `ZoneID`: an area drawn inside one camera's 
 
 | Table or view | Purpose |
 |---|---|
-| `face_templates` | A person's embeddings, encrypted by the application, with the recogniser that made them |
+| `face_templates` | A person's embeddings and the pictures they were made from, encrypted, with the recogniser that made them. A row with a `label` is loaded into the pipeline by the service; one face per `label` and recogniser |
 | `users` | Logins with the role `admin` or `viewer` |
 | `recordings` | An uploaded recording of one camera, its start time and its state. `Recorder.store(records, recording=<id>)` writes its stays apart from the live ones; deleting the recording deletes them |
-| `audit_log` | Every change to people, templates, zones, cameras, users and recordings, and every acknowledged alert. Written by triggers, without passwords, templates or camera addresses. `SET LOCAL app.user_id = '<users.id>'` in the transaction says who |
+| `audit_log` | Every change to people, templates, zones, cameras, users and recordings, and every acknowledged alert. Written by triggers, without passwords, templates, face pictures or camera addresses. `SET LOCAL app.user_id = '<users.id>'` in the transaction says who |
 | `person_last_seen` | Camera, zone and time each person was seen last |
 | `attendance_daily` | First time at a camera with role `entry`, last time at one with role `exit`, and the time between, per person and day |
 | `zone_stays` | A person's time in a zone as intervals that do not overlap |
@@ -105,10 +115,13 @@ docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
 - **It is only as good as the recognition.** A person the pipeline does not recognise is counted as an unknown face,
   and most faces are not recognised in practice (see [model-results.md](model-results.md)).
 - No pictures: `/presence` carries none, so the `snapshot` columns stay empty.
-- Names in the pipeline are still lost when the session stops. Nothing loads `face_templates` into it yet, and
-  nothing processes a recording: the tables are ready, the programs are not written.
+- Faces come from live video only (`enroll`): nothing adds a person from a photo file, and nothing processes a
+  recording. For recordings the tables are ready and the programs are not written.
 - Nothing is ever deleted by age. Snapshots are to be kept 90 days by default; there are none yet.
-- The key that encrypts face templates is the application's to keep; where it lives is not decided.
+- The key that encrypts faces is `FP_FACE_KEY` in the service's environment. It is sent to the database with
+  each query (pgcrypto encrypts on the server), so keep the connection on the loopback address or under TLS and
+  do not log statements with their parameters. Lose the key and the stored faces cannot be opened; there is no
+  way yet to change it.
 - `attendance_daily` counts by calendar day, so a shift over midnight shows as two days.
 - A camera's state is read every `REC_POLL_S` seconds: a change shorter than that is missed, and `at` is when the
   recorder noticed. While the recorder is down, nothing is noted.
@@ -123,6 +136,7 @@ docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
 | `recorder.py` | The recorder |
 | `migrate.py` | Runs the files of `migrations/` that are new to the database |
 | `migrations/001_init.sql` | Tables, views, audit triggers, roles. A change goes into a new file with the next number |
+| `migrations/002_faces.sql` | For the service's stored faces: `label` and the encrypted picture on `face_templates`, pgcrypto, the role `fp_service` |
 | `docker-compose.yml` | PostgreSQL 17 on the loopback address, and the daily backup |
 | `test_recorder.py` | Tests; need a running PostgreSQL and a superuser (`REC_DB`), work in a schema of their own |
 | `requirements.txt` | `psycopg` 3 |

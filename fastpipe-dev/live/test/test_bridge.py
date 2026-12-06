@@ -850,7 +850,8 @@ class Restart(unittest.TestCase):
         self.assertIn("address hidden", text)                   # the fake named the address; the bridge blanked it
 
     def test_set_before_the_pipeline_is_ready(self):
-        b = self.bridge([{"url": GATE, "zones": [LEFT]}, {"url": LOBBY}], FAKE_READY_DELAY_S="1.5")
+        # 4 s: the first GET /readyz waits for nvidia-smi, which takes 1.7 s on a GPU nothing else has open
+        b = self.bridge([{"url": GATE, "zones": [LEFT]}, {"url": LOBBY}], FAKE_READY_DELAY_S="4")
         v = b.viewer()
         s = v.wait(event("session"))
         self.assertEqual((s["ready"], [c["state"] for c in s["cameras"]]), (False, ["connecting", "connecting"]))
