@@ -20,6 +20,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | Document | Content |
 |---|---|
 | [pipeline.md](docs/pipeline.md) | Build and run the pipeline; measured capacity; models and their licences |
+| [system-architecture.html](docs/system-architecture.html) | The whole system in one drawing, and every component: why it is there, what it does, why it was built that way. Open it in a browser. Whoever changes the code updates it |
 | [architecture.md](docs/architecture.md) | Design of the pipeline and its CUDA kernels |
 | [service.md](docs/service.md) | The camera service and its test page: how to run it, settings, limits, what was measured |
 | [api.md](docs/api.md) | The service's endpoints and data formats, health probes and stored faces included |
