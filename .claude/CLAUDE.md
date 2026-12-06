@@ -29,6 +29,12 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
    `fastpipe-dev/models/det_r384.onnx`, with the AGPL-3.0 text beside it. No other model file without being asked.
 4. **Changes go in by branch and pull request.** Do not push to `main` and do not merge unless asked.
 5. **Docs are plain and short.** Lead with the result, and say what was not tested.
+6. **The architecture page follows the code** (owner's rule, 6 December 2026). Whoever changes the code updates
+   `docs/system-architecture.html` in the same pull request: the drawing, the piece that changed, and the tested
+   and not tested lists. The page covers every component, each with why it is there, what it does, why that choice
+   was made over the alternatives, and where it stops. Write it in simple English and keep the technical details:
+   names, numbers, formats, file paths. If the reason for a choice was never recorded, say so; do not make one up.
+   The owner's claude.ai page "fastpipe architecture" is a copy of this file: publish it again after a change.
 
 ## Facts to know before changing things
 
