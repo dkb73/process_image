@@ -1,0 +1,3 @@
+# database dumps and your own settings for docker compose
+backups/
+.env
