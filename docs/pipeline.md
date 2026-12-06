@@ -26,15 +26,17 @@ licences are in [model-results.md](model-results.md).
 
 ## Layout
 
-`fastpipe/` holds the pipeline and what it needs to run, nothing else.
+`fastpipe/` holds the code that runs on site: the pipeline, the service in front of it and the recorder.
 
 | Path | Content |
 |---|---|
 | `fastpipe/src/` | The pipeline: decoder, CUDA kernels, GPU tracker, TensorRT wrapper, scheduler |
 | `fastpipe/CMakeLists.txt` | Build file |
 | `fastpipe/setup/` | Install TensorRT, build the pipeline, prepare ONNX files, build engines and thresholds |
+| `fastpipe/service/` | The service and its camera page: `bridge.py`, `presence.py`, `faces.py`, `index.html` ([service.md](service.md)) |
+| `fastpipe/recorder/` | The recorder and the database migrations ([recorder.md](recorder.md)) |
 
-Everything else is in `fastpipe-dev/`: the service and its camera page ([service.md](service.md)), the Docker
+Everything else is in `fastpipe-dev/`: the service's start scripts and tests ([service.md](service.md)), the Docker
 files ([docker.md](docker.md)), the model comparison ([model-results.md](model-results.md)) and every measuring
 or checking script ([tools.md](tools.md)).
 

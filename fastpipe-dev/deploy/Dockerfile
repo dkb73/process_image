@@ -74,7 +74,8 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin fastpipe \
 
 COPY --from=build /src/fastpipe/build/fastpipe /opt/fastpipe/build/fastpipe
 COPY fastpipe/setup/build_engines.sh /opt/fastpipe/setup/build_engines.sh
-COPY fastpipe-dev/live/bridge.py fastpipe-dev/live/presence.py fastpipe-dev/live/index.html /opt/fastpipe-dev/live/
+COPY fastpipe/service/bridge.py fastpipe/service/presence.py fastpipe/service/faces.py fastpipe/service/index.html \
+     /opt/fastpipe/service/
 COPY fastpipe-dev/deploy/entrypoint.sh fastpipe-dev/deploy/healthcheck.py /opt/fastpipe-deploy/
 # A separate chmod, not COPY --chmod: that flag needs BuildKit, and this file should also build with Docker's older
 # builder (the one a plain docker.io install has, without the buildx plugin).

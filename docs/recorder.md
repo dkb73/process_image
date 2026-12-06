@@ -1,6 +1,6 @@
 # Recorder: who was where, kept in PostgreSQL
 
-`fastpipe-dev/recorder/recorder.py` reads the service's `GET /presence` every 2 seconds and writes one row per stay
+`fastpipe/recorder/recorder.py` reads the service's `GET /presence` every 2 seconds and writes one row per stay
 into PostgreSQL. With it, "where was this person today" and "who came in through the gate" are SQL queries, and the
 answers survive a restart of the service. The same folder holds the tables the dashboard will need (people, face
 templates, cameras, users, recordings), an audit log kept by the database itself, three database roles and a daily
@@ -23,9 +23,9 @@ than UTC.
 
 ```bash
 docker compose -f fastpipe-dev/recorder/docker-compose.yml up -d     # PostgreSQL on 127.0.0.1:5432, daily backup
-pip install -r fastpipe-dev/recorder/requirements.txt
-python3 fastpipe-dev/recorder/migrate.py                             # makes the tables; run again after an update
-python3 fastpipe-dev/recorder/recorder.py
+pip install -r fastpipe/recorder/requirements.txt
+python3 fastpipe/recorder/migrate.py                                 # makes the tables; run again after an update
+python3 fastpipe/recorder/recorder.py
 ```
 
 | Setting | Default | Meaning |
@@ -130,6 +130,9 @@ docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
   when it gets slow.
 
 ## Files
+
+`recorder.py`, `migrate.py`, `migrations/` and `requirements.txt` are in `fastpipe/recorder/`. `docker-compose.yml`
+and `test_recorder.py` are in `fastpipe-dev/recorder/`.
 
 | File | Purpose |
 |---|---|

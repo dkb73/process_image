@@ -346,9 +346,10 @@ each `E`.
 `--live-size WxH` (1280x720) and `--live-fps` (30) describe the pushed video, `--det-zoom` (0.1 to 1) shrinks the
 picture for the detector only, and `--live-video <dir>` names the folder for the video pieces.
 
-**Service and test page.** `../fastpipe-dev/live/` holds the service over this interface (WebSocket, IP camera
+**Service and test page.** `../fastpipe/service/` holds the service over this interface (WebSocket, IP camera
 commands, video pieces passed on to viewers, a camera list it keeps running by itself, a per-second presence
-summary), a browser page and the tools that tested network cameras; see [service.md](service.md) for what was measured.
+summary), and a browser page; the tools that tested network cameras are in `../fastpipe-dev/live/test/`. See
+[service.md](service.md) for what was measured.
 
 ## 13. Recogniser and match thresholds
 

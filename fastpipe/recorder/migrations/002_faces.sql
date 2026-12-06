@@ -1,4 +1,4 @@
--- Faces kept between runs of the service (fastpipe-dev/live/faces.py writes and reads them).
+-- Faces kept between runs of the service (fastpipe/service/faces.py writes and reads them).
 --
 -- A row of face_templates is one face the pipeline matches against: the embedding (template), the picture it was
 -- made from (image), and the gallery row of the pipeline it is loaded into (label). The service loads every row of

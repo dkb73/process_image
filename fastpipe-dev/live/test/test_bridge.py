@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ../bridge.py with fake_fastpipe.py in place of the pipeline: no GPU, no camera, and no network beyond
+"""Tests for fastpipe/service/bridge.py with fake_fastpipe.py in place of the pipeline: no GPU, no camera, and no network beyond
 this machine's loopback address (standard library only).
 
 Each test class starts bridge.py as a process of its own, on a free port, with its own folders in the temporary
@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIVE = os.path.dirname(HERE)
+LIVE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "fastpipe", "service")     # bridge.py, presence.py, faces.py
 sys.path.insert(0, HERE)
 sys.path.insert(0, LIVE)
 import bridge  # noqa: E402    (only for the tests of its parts; the sessions run in a process of their own)
@@ -845,6 +845,8 @@ class Restart(unittest.TestCase):
         recs = b.get(f"/presence?since={t1}&cam=gate")[1]
         self.assertTrue(recs)
         self.assertEqual({u for r in recs for u in r["Users"]}, set())
+        # the second the pipeline died in was finished under her name, not as a person nobody named
+        self.assertEqual({u for r in b.get(f"/presence?since={t0}&cam=gate")[1] for u in r["Users"]}, {"carol"})
         text = json.dumps(v.got(lambda m: isinstance(m, dict)))
         self.assertNotIn(SECRET, text)
         self.assertIn("address hidden", text)                   # the fake named the address; the bridge blanked it

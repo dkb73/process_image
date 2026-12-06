@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ../presence.py. Made-up result lines and a clock the tests move by hand: no GPU, no network.
+"""Tests for fastpipe/service/presence.py. Made-up result lines and a clock the tests move by hand: no GPU, no network.
 
 run: python3 test_presence.py
 """
@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "fastpipe", "service"))
 from presence import Presence  # noqa: E402
 
 T0 = calendar.timegm((2026, 12, 3, 10, 15, 42))     # the start of a whole UTC second

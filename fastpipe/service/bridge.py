@@ -825,6 +825,7 @@ def run_standing():
             with session_lock:
                 mine = session is s
             if mine:
+                presence.finish_open()  # the last seconds of this run keep the names they were seen under
                 for label in s.names:
                     presence.set_name(label, None)
                 nxt = Session(s.cams, None, s.zoom, s.sources, prev=s)

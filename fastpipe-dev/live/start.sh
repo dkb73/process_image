@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start the camera test page.
-#   1. copies the bridge and the page to the laptop
+#   1. copies the bridge and the page (fastpipe/service) to the laptop
 #   2. starts the bridge there, next to the GPU pipeline (inside WSL)
 #   3. tunnels it to this Mac and opens http://localhost:8765
 # Ctrl-C stops the bridge and the pipeline. Nothing is opened on the laptop's network: the page is reached only
@@ -20,8 +20,11 @@ OPTS=(-i "${LAPTOP_KEY:-$HOME/.ssh/id_ed25519}" -o BatchMode=yes -o ConnectTimeo
 # key never has to go into ~/.ssh/known_hosts.
 [ -f "$DIR/laptop_known_hosts" ] && OPTS+=(-o "UserKnownHostsFile=$DIR/laptop_known_hosts" -o StrictHostKeyChecking=yes)
 set -e
+SVC="$DIR/../../fastpipe/service"
 ssh "${OPTS[@]}" "$LUSER@$LAPTOP" "if not exist E:\\bench\\fastpipe-dev\\live mkdir E:\\bench\\fastpipe-dev\\live"
-scp -q "${OPTS[@]}" "$DIR/bridge.py" "$DIR/presence.py" "$DIR/index.html" "$DIR/wsl_run.sh" "$LUSER@$LAPTOP:E:/bench/fastpipe-dev/live/"
+ssh "${OPTS[@]}" "$LUSER@$LAPTOP" "if not exist E:\\bench\\fastpipe\\service mkdir E:\\bench\\fastpipe\\service"
+scp -q "${OPTS[@]}" "$SVC/bridge.py" "$SVC/presence.py" "$SVC/faces.py" "$SVC/index.html" "$LUSER@$LAPTOP:E:/bench/fastpipe/service/"
+scp -q "${OPTS[@]}" "$DIR/wsl_run.sh" "$LUSER@$LAPTOP:E:/bench/fastpipe-dev/live/"
 echo "Page: http://localhost:$PORT   (Ctrl-C to stop)"
 # the page needs Chrome's video encoder; fall back to the default browser if Chrome is not installed
 if [ -z "$NO_OPEN" ]; then (sleep 2; open -a "Google Chrome" "http://localhost:$PORT" 2>/dev/null || open "http://localhost:$PORT") & fi

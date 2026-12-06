@@ -7,8 +7,8 @@ it was built from are in `.claude/memory/`.
 
 | Path | Content |
 |---|---|
-| `fastpipe/` | The GPU-resident pipeline (C++17, CUDA, TensorRT). Main code only: `src/`, `CMakeLists.txt`, `setup/` |
-| `fastpipe-dev/` | Everything else: the service bridge and camera page (`live/`), the Docker files and health check (`deploy/`), the detector's model file and its licence (`models/`), the recorder, database migrations and backup for PostgreSQL (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
+| `fastpipe/` | Main code only. The GPU-resident pipeline (C++17, CUDA, TensorRT): `src/`, `CMakeLists.txt`, `setup/`. The service and camera page (`service/`: `bridge.py`, `presence.py`, `faces.py`, `index.html`). The recorder and database migrations (`recorder/`) |
+| `fastpipe-dev/` | Everything else: the service's start scripts and tests (`live/`), the Docker files and health check (`deploy/`), the detector's model file and its licence (`models/`), PostgreSQL with its backup and the recorder's tests (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
 | `docs/` | Every document. The root `README.md` lists them |
 
 The original Triton-based pipeline (`src/`, `client/`, `proto/`, its documents, sample photos and clips) was removed
@@ -16,8 +16,9 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
 
 ## Rules the owner set
 
-1. **Three folders, no more.** `fastpipe/` holds only the pipeline (`src/`, `CMakeLists.txt`, `setup/`): no
-   benchmarks, evaluators, test scripts, camera page or documents there. `docs/` holds every document.
+1. **Three folders, no more.** `fastpipe/` holds the main code: the pipeline (`src/`, `CMakeLists.txt`, `setup/`)
+   and, since 6 December 2026 at the owner's request, the tested service (`service/`) and recorder (`recorder/`).
+   No benchmarks, evaluators, test scripts or documents there. `docs/` holds every document.
    `fastpipe-dev/` holds everything else. Do not add a folder or a loose file at the repository root.
 2. **Folders, not loose files.** Inside `fastpipe-dev/`, put each new file in a folder named for its purpose. Keep
    the indexes current: the document table in the root `README.md`, the file tables in `docs/service.md`,
@@ -43,10 +44,10 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   around that for close-up cameras.
 - **Licences:** none of the model weights can go into a commercial product as they are (YOLOv8n-face is AGPL-3.0,
   EdgeFace is CC BY-NC-SA 4.0, the InsightFace weights are non-commercial).
-- **The service** is `fastpipe-dev/live/bridge.py` over `fastpipe --live`: one session at a time, up to 16 cameras
+- **The service** is `fastpipe/service/bridge.py` over `fastpipe --live`: one session at a time, up to 16 cameras
   (`FP_MAX_CAMS`, at most 64), no login. A camera is an IP camera read over RTSP by the pipeline itself (H.264 or
   H.265, its own size, reconnects by itself) or video pushed by a browser. `GET /presence` gives one record per
-  camera, zone and second (`fastpipe-dev/live/presence.py`). Endpoints, data formats and the `/healthz` and
+  camera, zone and second (`fastpipe/service/presence.py`). Endpoints, data formats and the `/healthz` and
   `/readyz` probes are in `docs/api.md`.
 - **Two ways to run a session.** A client starts it and it ends when that client's WebSocket closes. Or
   `FP_CAMERAS` names a JSON camera list: the service then runs those cameras with nobody connected, restarts the
@@ -61,7 +62,7 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   with WebCodecs and shows it about 1.3 s late with the boxes of the same frame. Nothing is re-encoded.
 - **Faces kept between runs:** with `FP_DB` (PostgreSQL, `psycopg` 3) and `FP_FACE_KEY`, the bridge writes each
   named face (embedding and 112x112 picture, encrypted with pgcrypto) into the recorder's `face_templates` and
-  loads every one into the pipeline at each start (`fastpipe-dev/live/faces.py`, migration `002_faces.sql`,
+  loads every one into the pipeline at each start (`fastpipe/service/faces.py`, migration `002_faces.sql`,
   pipeline control line `G <label> <Base64 row>`). `forget` removes one. Neither the key nor an embedding may
   reach a log or a client. Run once on a T4 in the cloud on 6 December 2026 with one stand-in camera
   (`fastpipe-dev/live/test/faces_run.py`); not in the container (no `psycopg` there), not on the laptop, not in
