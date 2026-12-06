@@ -39,8 +39,8 @@ unhealthy, and how to monitor it, is in [supervision.md](supervision.md).
 - **TensorRT 10 on the host** (the default; see [TensorRT](#tensorrt-from-the-host-or-in-the-image)). The image does
   not carry it.
 - The ONNX model files in one folder: `det_r384.onnx` and the recogniser's file (`rec_edgeface_s.onnx` for the
-  default). They are not in this repository. [pipeline.md](pipeline.md) says where they come
-  from and what their licences allow.
+  default). The detector file is in this repository at `fastpipe-dev/models/det_r384.onnx`; the recogniser's is
+  not. [pipeline.md](pipeline.md) says where they come from and what their licences allow.
 - About 15 GB of free disk for the build: the build stage's CUDA image is 11.5 GB. It is not part of the result.
 
 ## Build and run

@@ -20,4 +20,7 @@ code lives at the PUBLIC repo `patelchaitany/process_image` (default branch `mai
   mentions the client-side laptop). `fastpipe-dev/.gitignore` already covers the first two.
 - The repo root `.gitignore` ignores model files, pictures and clips by extension (since 2026-12-03).
 - Model weight files are not committed (EdgeFace and InsightFace weights are non-commercial, YOLOv8n-face is AGPL).
+  One exception: on 2026-12-06 the user asked for the detector file to be uploaded. It is
+  `fastpipe-dev/models/det_r384.onnx` with the AGPL-3.0 text in `LICENSE` beside it, and the root `.gitignore`
+  re-includes that one path. Do not add another model file unless the user asks for it by name.
 - `benchmark-results/models` is now a symlink to `fastpipe-dev/benchmarks/models`.

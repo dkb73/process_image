@@ -62,8 +62,17 @@ in WSL); change them for yours.
 
 ## Models
 
-Model files are not in this repository. [model-candidates.md](model-candidates.md) lists where each comes
-from, and `fastpipe/setup/prep_onnx.py` prepares the ONNX files the engines are built from.
+One model file is in this repository: the detector, `fastpipe-dev/models/det_r384.onnx` (12.2 MB, AGPL-3.0, the
+licence text is beside it). The recogniser files are not here: [model-candidates.md](model-candidates.md) lists
+where each comes from, and `fastpipe/setup/prep_onnx.py` prepares the ONNX files the engines are built from.
+`build_engines.sh` reads all of them from one folder (`MODELS=`), so copy the detector file to the folder that
+holds the recogniser's.
+
+The detector file is the lindevs release 1.0.1 with the graph changed and the weights untouched: dynamic batch,
+the anchor grid regenerated for 640×384, the final Transpose removed (output `[N, 5, 5040]`). The script that
+regenerated the anchor grid is not in this repository. **Not tested:** an engine built from a fresh clone of this
+repository. The file's size, input and output were checked; it was not compared with the copy on the test
+machine, which was switched off.
 
 | Role | Default | Other engines |
 |---|---|---|
