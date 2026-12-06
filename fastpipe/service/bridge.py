@@ -1610,7 +1610,13 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 2:         # a frame for a slot that does not exist, or with no session, is ignored
                     if mine and mine.alive and len(data) > 8:
                         cam, _key, _r, seq = struct.unpack_from("<BBHI", data)
+                        n = getattr(mine, "browser_frames", 0) + 1
+                        mine.browser_frames = n
+                        if n == 1 or n % 150 == 0:
+                            log(f"browser video: {n} frames, last cam={cam} seq={seq} bytes={len(data)}")
                         mine.frame(cam, seq, data[8:])
+                    elif mine is None:
+                        log("browser sent video with no session; ignored")
                     continue
                 mine = command(client, mine, data)
         except (ConnectionError, OSError, ValueError, KeyError) as e:

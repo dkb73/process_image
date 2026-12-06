@@ -58,7 +58,9 @@
   .none { color: var(--muted); font-size: 12px; }
   #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; }
   #toast.show { opacity: .95; }
-  video.src { position: absolute; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+  /* Full size (behind canvas): 2×2 px breaks clip/file decode on Chrome/Windows; preview stays black. */
+  video.src { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; pointer-events: none; z-index: 0; }
+  .stage canvas { z-index: 1; }
   #list { margin: 16px 20px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
   #camlist { list-style: none; margin: 0 0 10px; padding: 0; }
   #camlist li { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
@@ -243,6 +245,7 @@ class Panel {
     this.sourceGen = 0;
     this.sentN = 0; this.resN = 0; this.gpuMs = 0; this.fpsSent = 0; this.fpsRes = 0;
     this.lastCap = 0;
+    this.lastVideoT = -1;
     this.lastList = 0;
 
     const el = document.importNode($('#tpl').content, true).firstElementChild;
@@ -253,7 +256,8 @@ class Panel {
     this.canvas = $('canvas', el);
     this.ctx = this.canvas.getContext('2d');
     this.stage = $('.stage', el);
-    this.work = new OffscreenCanvas(W, H);
+    this.work = document.createElement('canvas');
+    this.work.width = W; this.work.height = H;
     this.wctx = this.work.getContext('2d', { alpha: false });
     this.video = document.createElement('video');
     this.video.className = 'src';
@@ -337,15 +341,29 @@ class Panel {
   }
   async openUrl(url) {
     this.video.src = url;
-    try { await this.video.play(); } catch (e) { toast('Could not play that video: ' + e.message); return; }
+    try {
+      await new Promise((resolve, reject) => {
+        const ok = () => { cleanup(); resolve(); };
+        const bad = () => { cleanup(); reject(new Error(this.video.error ? this.video.error.message : 'load failed')); };
+        const cleanup = () => {
+          this.video.removeEventListener('loadeddata', ok);
+          this.video.removeEventListener('error', bad);
+        };
+        if (this.video.readyState >= 2) return resolve();
+        this.video.addEventListener('loadeddata', ok, { once: true });
+        this.video.addEventListener('error', bad, { once: true });
+      });
+      await this.video.play();
+    } catch (e) { toast('Could not play that video: ' + e.message); return; }
     $('.empty', this.el).hidden = true;
-    // take frames from the decoded video track when possible: it keeps its pace when the page is not in front
-    let track = null;
-    try { track = this.video.captureStream ? this.video.captureStream().getVideoTracks()[0] || null : null; } catch (e) {}
-    this.pump(track);
+    // File/clip: do not use captureStream + MediaStreamTrackProcessor. On Chrome/Windows that path
+    // often never yields frames; pump() then returns and never falls back, so the canvas stays black.
+    // Frames are also sampled in render(): this video is opacity 0, so requestVideoFrameCallback
+    // (presentation) often never runs, while the visible picture is canvas.drawImage(video) on rAF.
+    // https://wicg.github.io/video-rvfc/ — callbacks follow frames presented for composition.
+    this.pump(null);
   }
-  // Frames come straight from the camera track where the browser allows it (keeps running in a background tab);
-  // otherwise from the playing <video>.
+  // Live camera tracks: MediaStreamTrackProcessor. File/clip: requestVideoFrameCallback on <video>.
   async pump(track) {
     const gen = this.sourceGen;
     if (track && 'MediaStreamTrackProcessor' in window) {
@@ -378,18 +396,29 @@ class Panel {
     const s = Math.min(W / sw, H / sh), dw = sw * s, dh = sh * s;
     if (dw < W - 1 || dh < H - 1) { this.wctx.fillStyle = '#000'; this.wctx.fillRect(0, 0, W, H); }
     this.wctx.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
-    const bmp = this.work.transferToImageBitmap();
     if (!this.sending) {
-      if (this.preview) this.preview.close();
-      this.preview = bmp;
+      const bmp = this.work.transferToImageBitmap ? this.work.transferToImageBitmap() : null;
+      if (bmp) { if (this.preview) this.preview.close(); this.preview = bmp; }
       return;
     }
+    if (!this.enc) return;
     const seq = this.seq++;
-    const vf = new VideoFrame(bmp, { timestamp: seq * USPF, duration: USPF });
-    try { this.enc.encode(vf, { keyFrame: seq % 60 === 0 }); } finally { vf.close(); }
-    this.frames.push({ seq, bmp, t: now });
+    let vf;
+    try {
+      vf = new VideoFrame(this.work, { timestamp: seq * USPF, duration: USPF });
+      this.enc.encode(vf, { keyFrame: seq === 0 || seq % 60 === 0 });
+    } catch (e) {
+      if (!this.encFail) { this.encFail = true; toast('Video encoder: ' + (e && e.message ? e.message : e), 10000); }
+      return;
+    } finally { if (vf) try { vf.close(); } catch (e) {} }
     this.sentN++;
-    while (this.frames.length > 90) this.frames.shift().bmp.close();     // results more than 3 s behind
+    try {
+      const bmp = createImageBitmap(this.work);
+      bmp.then((b) => {
+        this.frames.push({ seq, bmp: b, t: now });
+        while (this.frames.length > 90) this.frames.shift().bmp.close();
+      }).catch(() => {});
+    } catch (e) { /* display copy optional; encode already queued */ }
   }
 
   async beginSending(pipe) {
@@ -408,7 +437,7 @@ class Panel {
     const base = { width: W, height: H, bitrate: 3_500_000, framerate: FPS, latencyMode: 'realtime', avc: { format: 'annexb' } };
     let cfg = null;
     for (const codec of ['avc1.42E01F', 'avc1.4D401F', 'avc1.64001F']) {
-      for (const hw of ['prefer-hardware', 'no-preference']) {
+      for (const hw of ['prefer-software', 'no-preference', 'prefer-hardware']) {
         const c = { ...base, codec, hardwareAcceleration: hw };
         try { if ((await VideoEncoder.isConfigSupported(c)).supported) { cfg = c; break; } } catch (e) {}
       }
@@ -428,7 +457,11 @@ class Panel {
       },
       error: (e) => { toast('Video encoder error: ' + e.message); stop(); },
     });
+    this.encFail = false;
     this.enc.configure(cfg);
+    for (let i = 0; i < 45 && this.enc.state && this.enc.state !== 'configured'; i++) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
     this.sending = true;
     this.sendZones();
   }
@@ -704,7 +737,18 @@ class Panel {
     this.canvas.height = Math.round(w * this.camH / this.camW);
     this.dpr = dpr;
   }
+  // Clip/file video is opacity 0. The picture on screen is drawImage(video) below, on rAF.
+  // requestVideoFrameCallback follows presented frames and often never runs here, so encode
+  // must sample this same loop. https://wicg.github.io/video-rvfc/
+  sampleClip() {
+    const v = this.video;
+    if (this.rtsp || this.stream || !v.videoWidth || v.paused) return;
+    if (v.currentTime === this.lastVideoT) return;
+    this.lastVideoT = v.currentTime;
+    this.onFrame(v, v.videoWidth, v.videoHeight);
+  }
   render(now) {
+    this.sampleClip();
     if (this.sending) {
       // newest kept frame that is old enough (steady delay) and has its boxes; frames whose result never came are skipped
       const target = now - this.delay;
@@ -744,6 +788,7 @@ class Panel {
     c.fillStyle = '#000';
     c.fillRect(0, 0, cw, ch);
     if (img) c.drawImage(img, 0, 0, cw, ch);
+    else if (this.video.videoWidth) c.drawImage(this.video, 0, 0, cw, ch);
     c.lineJoin = 'round';
     c.font = `600 ${12 * dpr}px -apple-system, "Segoe UI", sans-serif`;
     c.textBaseline = 'top';
