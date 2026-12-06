@@ -8,7 +8,7 @@ it was built from are in `.claude/memory/`.
 | Path | Content |
 |---|---|
 | `fastpipe/` | The GPU-resident pipeline (C++17, CUDA, TensorRT). Main code only: `src/`, `CMakeLists.txt`, `setup/` |
-| `fastpipe-dev/` | Everything else: the service bridge and camera page (`live/`), the Docker files and health check (`deploy/`), the recorder, database migrations and backup for PostgreSQL (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
+| `fastpipe-dev/` | Everything else: the service bridge and camera page (`live/`), the Docker files and health check (`deploy/`), the detector's model file and its licence (`models/`), the recorder, database migrations and backup for PostgreSQL (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
 | `docs/` | Every document. The root `README.md` lists them |
 
 The original Triton-based pipeline (`src/`, `client/`, `proto/`, its documents, sample photos and clips) was removed
@@ -24,7 +24,8 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
    `docs/docker.md` and `docs/model-results.md`, and `docs/tools.md`.
 3. **This repository is public.** Never commit machine addresses, ssh users or host keys
    (`fastpipe-dev/live/local.env`, `fastpipe-dev/live/laptop_known_hosts`), pictures or clips that show faces, model
-   weight files, or `.env` files.
+   weight files, or `.env` files. One exception, at the owner's request on 6 December 2026: the detector file
+   `fastpipe-dev/models/det_r384.onnx`, with the AGPL-3.0 text beside it. No other model file without being asked.
 4. **Changes go in by branch and pull request.** Do not push to `main` and do not merge unless asked.
 5. **Docs are plain and short.** Lead with the result, and say what was not tested.
 

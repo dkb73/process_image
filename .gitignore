@@ -7,6 +7,8 @@ __pycache__/
 # never in this repository: your own settings, model files, pictures and clips (they can show faces)
 .env
 *.onnx
+# the one model file that is here: the detector, with its licence beside it (the owner's decision, December 2026)
+!fastpipe-dev/models/det_r384.onnx
 *.plan
 *.engine
 *.pt

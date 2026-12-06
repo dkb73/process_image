@@ -12,7 +12,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | Folder | Content |
 |---|---|
 | [`fastpipe/`](fastpipe/) | The pipeline and what it needs to run: sources, build file, setup scripts. Nothing else |
-| [`fastpipe-dev/`](fastpipe-dev/) | Everything else: the service and its camera page (`live/`), the Docker files (`deploy/`), the recorder that keeps who was where in PostgreSQL (`recorder/`), the model comparison (`benchmarks/`), measuring and checking scripts (`tools/`) |
+| [`fastpipe-dev/`](fastpipe-dev/) | Everything else: the service and its camera page (`live/`), the Docker files (`deploy/`), the detector's model file (`models/`), the recorder that keeps who was where in PostgreSQL (`recorder/`), the model comparison (`benchmarks/`), measuring and checking scripts (`tools/`) |
 | [`docs/`](docs/) | Every document |
 
 ## Documents
@@ -32,7 +32,8 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 
 ## Licences
 
-Model files are not in this repository, and none of the weights can go into a commercial product as they are:
+The detector's model file is in `fastpipe-dev/models/` with its licence; the recogniser files are not in this
+repository. None of the weights can go into a commercial product as they are:
 YOLOv8n-face is AGPL-3.0, EdgeFace is CC BY-NC-SA 4.0, and the InsightFace weights are for non-commercial research.
 The table is in [model-results.md](docs/model-results.md#licences).
 
