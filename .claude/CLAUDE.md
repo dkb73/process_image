@@ -10,16 +10,19 @@ it was built from are in `.claude/memory/`.
 | `fastpipe/` | Main code only. The GPU-resident pipeline (C++17, CUDA, TensorRT): `src/`, `CMakeLists.txt`, `setup/`. The service and camera page (`service/`: `bridge.py`, `presence.py`, `faces.py`, `index.html`). The recorder and database migrations (`recorder/`) |
 | `fastpipe-dev/` | Everything else: the service's start scripts and tests (`live/`), the Docker files and health check (`deploy/`), the detector's model file and its licence (`models/`), PostgreSQL with its backup and the recorder's tests (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
 | `docs/` | Every document. The root `README.md` lists them |
+| `terraform_draft/` | GCP Terraform for one GPU VM (`terraform/`), added 7 December 2026. The precise steps are `terraform_draft/RUNBOOK.md`. Never commit `terraform.tfvars`, state, or `.terraform/` |
 
 The original Triton-based pipeline (`src/`, `client/`, `proto/`, its documents, sample photos and clips) was removed
 from `main` on 3 December 2026 at the owner's request. It is in the git history up to commit `6738c76`.
 
 ## Rules the owner set
 
-1. **Three folders, no more.** `fastpipe/` holds the main code: the pipeline (`src/`, `CMakeLists.txt`, `setup/`)
+1. **Product code stays in three folders.** `fastpipe/` holds the main code: the pipeline (`src/`, `CMakeLists.txt`, `setup/`)
    and, since 6 December 2026 at the owner's request, the tested service (`service/`) and recorder (`recorder/`).
    No benchmarks, evaluators, test scripts or documents there. `docs/` holds every document.
-   `fastpipe-dev/` holds everything else. Do not add a folder or a loose file at the repository root.
+   `fastpipe-dev/` holds everything else. Do not add another folder or a loose file at the repository root.
+   Exception, 7 December 2026, at the owner's request: `terraform_draft/` holds the GCP Terraform so a pull request
+   can contain it. The precise runbook is `terraform_draft/RUNBOOK.md`. `docs/gcp-runbook.md` only points there.
 2. **Folders, not loose files.** Inside `fastpipe-dev/`, put each new file in a folder named for its purpose. Keep
    the indexes current: the document table in the root `README.md`, the file tables in `docs/service.md`,
    `docs/docker.md` and `docs/model-results.md`, and `docs/tools.md`.

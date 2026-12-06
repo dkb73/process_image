@@ -13,7 +13,7 @@ code lives at the PUBLIC repo `patelchaitany/process_image` (default branch `mai
 **Why:** the repo is public, and the local tree holds private machine details.
 
 **How to apply:**
-- Publish by cloning the repo to a temporary folder, copying `fastpipe/`, `fastpipe-dev/`, `docs/`, the root `README.md` and `.gitignore`, and `.claude/` in (rsync), committing on a branch and
+- Publish by cloning the repo to a temporary folder, copying `fastpipe/`, `fastpipe-dev/`, `docs/`, `terraform_draft/` (not `terraform.tfvars`, not `*.tfstate`, not `.terraform/`), the root `README.md` and `.gitignore`, and `.claude/` in (rsync), committing on a branch and
   opening a pull request. Do not push to `main` directly unless the user says so.
 - Never publish: `fastpipe-dev/live/local.env` (laptop address and ssh user), `fastpipe-dev/live/laptop_known_hosts`,
   `fastpipe-dev/live/screenshot.jpg` (faces), the proposal PDF, or the rest of `benchmark-results/` (the big REPORT.md

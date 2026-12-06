@@ -493,6 +493,15 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       </div>
     </div>
     <div class="piece">
+      <div class="name"><h3>GCP VM</h3><span class="path">terraform_draft</span></div>
+      <div class="body">
+        <p><span class="lbl">Why it is there.</span> To get one GPU machine in Google Cloud without leaving disks or firewall rules behind.</p>
+        <p><span class="lbl">What it does.</span> Terraform creates one Spot Ubuntu 24.04 VM, one data disk, and an SSH firewall. A script on that VM then builds the container. The page is reached through an SSH tunnel. Steps, including the failures from the December 2026 bring-up, are in <code>terraform_draft/RUNBOOK.md</code>.</p>
+        <p><span class="lbl">Why this choice.</span> The Terraform used to sit beside this repository, so a pull request could not contain it. It is now <code>terraform_draft/</code> inside the repository, and the VM checkout is that one tree.</p>
+        <p class="limit"><span class="lbl">Limit.</span> Not run on GCP again after the move. State and <code>terraform.tfvars</code> are not in git.</p>
+      </div>
+    </div>
+    <div class="piece">
       <div class="name"><h3>Tests and stand-ins</h3><span class="path">fastpipe-dev/live/test</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> Most of the service can be checked without a GPU or a camera.</p>
@@ -513,6 +522,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
           <tr><td><code>fastpipe/recorder</code></td><td><code>recorder.py</code>, <code>migrate.py</code>, <code>migrations/</code>, <code>requirements.txt</code></td></tr>
           <tr><td><code>fastpipe-dev</code></td><td>Tests, start scripts, Docker files, the detector's model file, the model comparison, measuring scripts</td></tr>
           <tr><td><code>docs</code></td><td>Every document</td></tr>
+          <tr><td><code>terraform_draft</code></td><td>GCP Terraform for one GPU VM. State and <code>terraform.tfvars</code> stay out of git</td></tr>
         </tbody>
       </table>
     </div>
@@ -525,6 +535,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
     <ul class="plain">
       <li>A real camera. Every camera so far was a recorded clip.</li>
       <li>The Docker image and the laptop's start scripts since the move.</li>
+      <li>The GCP Terraform after it moved into this repository. The last cloud run used it as a folder beside the repository.</li>
       <li>More than one stored face on the GPU, and a database on another machine.</li>
     </ul>
     <p><span class="lbl">Not built.</span></p>

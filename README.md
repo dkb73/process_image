@@ -14,6 +14,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | [`fastpipe/`](fastpipe/) | The code that runs on site: the pipeline (`src/`, build file, `setup/`), the service and its camera page (`service/`), the recorder and database migrations (`recorder/`) |
 | [`fastpipe-dev/`](fastpipe-dev/) | Everything else: the service's start scripts and tests (`live/`), the Docker files (`deploy/`), the detector's model file (`models/`), PostgreSQL for the recorder and its tests (`recorder/`), the model comparison (`benchmarks/`), measuring and checking scripts (`tools/`) |
 | [`docs/`](docs/) | Every document |
+| [`terraform_draft/`](terraform_draft/) | GCP Terraform for one GPU VM. `terraform.tfvars`, state, and `.terraform/` stay out of git |
 
 ## Documents
 
@@ -26,6 +27,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | [api.md](docs/api.md) | The service's endpoints and data formats, health probes and stored faces included |
 | [recorder.md](docs/recorder.md) | Keep who was where in PostgreSQL, and the faces the service knows: tables, views, roles, how to run it, limits |
 | [docker.md](docs/docker.md) | Run the service in a container; what was and was not tested |
+| [gcp-runbook.md](docs/gcp-runbook.md) | Points at [terraform_draft/RUNBOOK.md](terraform_draft/RUNBOOK.md): Spot GPU VM, container build, tear-down, and the failures from the December 2026 bring-up |
 | [supervision.md](docs/supervision.md) | Ways to get an unhealthy container restarted, and monitoring |
 | [model-results.md](docs/model-results.md) | Comparison of 17 detectors and 14 recognisers, and the recogniser choice |
 | [model-candidates.md](docs/model-candidates.md) | Every model considered, with source and licence |

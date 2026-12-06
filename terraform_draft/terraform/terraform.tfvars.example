@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars. Do not commit terraform.tfvars.
+
+project_id = "your-gcp-project-id"
+region     = "asia-south1"
+zone       = "asia-south1-b" # Mumbai T4 Spot (default). Fallback T4: asia-south1-a. asia-south1-c is L4 only.
+
+instance_name = "fastpipe-gpu-1"
+
+# One NVIDIA T4: n1-standard-8 is the usual shape (8 vCPU, 30 GB RAM).
+machine_type       = "n1-standard-8"
+gpu_type           = "nvidia-tesla-t4"
+gpu_count          = 1
+provisioning_model = "SPOT"
+
+# If T4 Spot is unavailable in a and b, use L4. The VM script reads the GPU and sets CUDA arch 86.
+# zone         = "asia-south1-c"
+# machine_type = "g2-standard-8"
+# gpu_type     = "nvidia-l4"
+
+boot_disk_size_gb = 120
+data_disk_size_gb = 200
+
+# Your current public IP with /32. Do not leave 0.0.0.0/0.
+ssh_allowed_cidr = "203.0.113.10/32"
+
+enable_public_ip = true

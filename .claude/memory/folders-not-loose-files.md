@@ -1,6 +1,6 @@
 ---
 name: folders-not-loose-files
-description: "Repo has three folders only: docs/, fastpipe/ (main code: pipeline, service, recorder), fastpipe-dev/ (everything else, grouped by purpose)"
+description: "Product code is docs/, fastpipe/, and fastpipe-dev/. terraform_draft/ is the GCP Terraform exception (7 December 2026)."
 metadata:
   type: feedback
 ---
@@ -40,3 +40,8 @@ Docker files and tools stay in `fastpipe-dev/`. So `fastpipe/` is the code that 
 
 See [[github-publishing]]. My interpretation: this applies to anything I create here, not only to what is pushed to
 GitHub; keeping `setup/` inside the main folder was my call (the pipeline cannot be built without it).
+
+On 2026-12-07 the owner asked for `terraform_draft/` (previously a sibling of this repository) to live inside it, on
+`fix/browser-clip-capture` only, so a pull request against upstream `main` can contain the GCP Terraform. The
+operator steps are `terraform_draft/RUNBOOK.md` (`docs/gcp-runbook.md` only points there). `terraform.tfvars`, state, and `.terraform/` stay untracked. Do not add
+further root folders.
