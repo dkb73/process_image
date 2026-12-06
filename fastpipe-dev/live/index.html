@@ -877,7 +877,7 @@ function connect() {
     }
     else if (m.event === 'session') onSession(m);
     else if (m.event === 'zones_set') { const p = panels.find((q) => q.pipe === m.cam); if (p && !p.drawing) p.setZones(m.zones || []); }
-    else if (m.event === 'name') names.set(+m.label, m.name);
+    else if (m.event === 'name') { if (m.name) names.set(+m.label, m.name); else names.delete(+m.label); }
     else if (m.event === 'video' && m.state === 'rejected') { /* a camera without video: its boxes are shown */ }
     else if (m.event === 'camera') {
       const p = panels.find((q) => q.pipe === m.cam);

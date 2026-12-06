@@ -134,6 +134,7 @@ struct DetCtx {
     // live mode: this tick's delivered boxes (pinned), and the enrolment it tried, if any
     LiveBox* live_h = nullptr;
     int* enroll_h = nullptr;
+    unsigned char* enroll_out_h = nullptr;   // what an enrolment stored: gallery row, then the face picture
     int enroll_label = -1;
     FrameDets* dbg_h = nullptr;     // FP_LIVE_DEBUG: the detector's raw result for the tick's first frame
 };
@@ -273,10 +274,13 @@ private:
         RecCand* cand = nullptr;
         LiveBox* live = nullptr;
         int* enroll_done = nullptr;
+        unsigned char* enroll_out = nullptr;
     } u_;
     struct Enroll { int cam; unsigned tid; int label; double t_req; };
+    struct GalleryRow { int label; std::vector<__half> row; };    // a face given from outside (control line G)
     std::mutex enroll_m_;
     std::deque<Enroll> enroll_q_;
+    std::deque<GalleryRow> gallery_q_;
     std::map<std::pair<int, int>, cudaGraphExec_t> uni_graphs_;
     std::vector<int> uni_R_;
     std::map<int, cudaGraphExec_t> uniA_, uniB_;   // graph A per frames bucket, graph B per recognition size

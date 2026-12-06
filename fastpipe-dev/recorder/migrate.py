@@ -22,7 +22,8 @@ def apply(conn):
     done = {r[0] for r in conn.execute("SELECT name FROM schema_migrations")}
     ran = []
     folder = os.path.join(HERE, "migrations")
-    for name in sorted(f for f in os.listdir(folder) if f.endswith(".sql")):
+    # not the hidden files a copy from a Mac leaves beside each file (._001_init.sql)
+    for name in sorted(f for f in os.listdir(folder) if f.endswith(".sql") and not f.startswith(".")):
         if name in done:
             continue
         with open(os.path.join(folder, name)) as f, conn.transaction():

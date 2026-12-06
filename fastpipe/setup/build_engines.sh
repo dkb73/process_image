@@ -10,7 +10,7 @@ mkdir -p $E
 build() {   # name onnx input item min opt max flags...
   local name=$1 onnx=$2 inp=$3 item=$4 lo=$5 opt=$6 hi=$7; shift 7
   [ -f "$onnx" ] || { echo "skip $name (no $onnx)"; return; }
-  [ -f "$E/$name.plan" ] && { echo "have $name"; return; }
+  [ -s "$E/$name.plan" ] && { echo "have $name"; return; }    # an interrupted build leaves an empty file: build again
   echo "== building $name"
   $TRT --onnx=$onnx --saveEngine=$E/$name.plan --inputIOFormats=fp16:chw --outputIOFormats=fp16:chw \
     --minShapes=$inp:${lo}x$item --optShapes=$inp:${opt}x$item --maxShapes=$inp:${hi}x$item \

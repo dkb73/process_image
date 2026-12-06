@@ -10,7 +10,12 @@ the same `ready` event, reads the same control lines on its input and prints lin
   Z <cam> ...         the camera's zones, then a `zones` event. A face is in the zone that holds the centre of its
                       box (the later zone where two overlap), else in zone 0
   E <cam> <t> <l>     `enrolled` when the camera is online and <t> is one of its tracks (1 or 2): that track carries
-                      label <l> from then on. Otherwise `enroll_failed` 0.2 s later
+                      label <l> from then on. Otherwise `enroll_failed` 0.2 s later. The event carries what was
+                      stored, as the real one's does: "emb" (1024 bytes, Base64) and "img" (112 x 112 RGB, Base64).
+                      They are made from the camera and track numbers, so every run gives a face the same ones
+  G <l> <row>         gallery row <l> is this face (Base64 of 1024 bytes), then a `face` event. A track whose own
+                      face it is carries label <l>, as if the real one had matched it
+  G <l> -             gallery row <l> is empty again
   V <cam> <0|1>       the video relay: while on, about a second of the camera's video goes to
                       <--live-video>/cam<cam>.<k>.fpv, followed by a `video` event that names the file
   Q                   exit with code 0 (so does the end of its input)
@@ -28,7 +33,11 @@ Environment, all optional:
   FAKE_PID_FILE        write the process id here, for a test that kills it
   FAKE_CTL_LOG         append every control line received to this file
   FAKE_LEAK=1          name each camera's address on stderr and in a `connecting` event, like a careless library
+  FAKE_OLD_ENROLL=1    leave "emb" and "img" out of `enrolled`, like a fastpipe built before faces were kept
 """
+import base64
+import functools
+import hashlib
 import json
 import os
 import struct
@@ -40,6 +49,28 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 W, H, FPS = 1280, 720, 30
 out_lock = threading.Lock()
 lock = threading.Lock()         # the cameras' state
+EMB_BYTES, FACE = 1024, 112
+gallery = {}                    # label -> its row, in the order they were stored (guarded by lock)
+
+
+@functools.lru_cache(maxsize=None)
+def face_row(cam, track):
+    """The embedding of one track's face: the same bytes in every run."""
+    return hashlib.shake_256(f"face {cam} {track}".encode()).digest(EMB_BYTES)
+
+
+def face_picture(cam, track):
+    return hashlib.shake_256(f"picture {cam} {track}".encode()).digest(FACE * FACE * 3)
+
+
+def label_of(cam, track):
+    """The gallery row that holds this track's face, the one stored last if there are several, or -1. The caller
+    holds lock."""
+    row = face_row(cam, track)
+    for label in reversed(list(gallery)):
+        if gallery[label] == row:
+            return label
+    return -1
 
 
 def put(line):
@@ -61,7 +92,6 @@ class Cam:
         self.online = False
         self.seq = 0            # number of the next frame; carries on when the camera comes back
         self.zones = []         # [(id, [(x, y), ...])]
-        self.labels = {}        # track -> label
         self.relay = False
         self.piece = []         # [(frame number, key frame, bytes)]
         self.piece_t = 0.0
@@ -89,7 +119,7 @@ def boxes(cam, seq):
             if inside(pts, cx / W, cy / H):
                 zone = zid
         out.append("[%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d]" % (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, track,
-                                                         1 if seq >= 15 else 0, cam.labels.get(track, -1), zone))
+                                                         1 if seq >= 15 else 0, label_of(cam.i, track), zone))
     return out
 
 
@@ -215,6 +245,20 @@ def main(argv):
             continue
         if w[0] == "Q":
             break
+        if w[0] == "G":
+            try:
+                label = int(w[1])
+                row = None if w[2] == "-" else base64.b64decode(w[2], validate=True)
+                ok = 0 <= label < 300 and (row is None or len(row) == EMB_BYTES)
+            except (IndexError, ValueError):
+                label, row, ok = -1, None, False
+            if ok:
+                with lock:
+                    gallery.pop(label, None)
+                    if row is not None:
+                        gallery[label] = row
+            event(event="face", label=label, ok=ok, empty=len(w) > 2 and w[2] == "-")
+            continue
         try:
             cam = cams[int(w[1])]
         except (IndexError, ValueError):
@@ -253,9 +297,14 @@ def main(argv):
             with lock:
                 ok = cam.online and track in (1, 2)
                 if ok:
-                    cam.labels[track] = label
-            if ok:
+                    gallery.pop(label, None)
+                    gallery[label] = face_row(cam.i, track)
+            if ok and env("FAKE_OLD_ENROLL"):
                 event(event="enrolled", cam=cam.i, track=track, label=label)
+            elif ok:
+                event(event="enrolled", cam=cam.i, track=track, label=label, img_w=FACE, img_h=FACE,
+                      emb=base64.b64encode(face_row(cam.i, track)).decode(),
+                      img=base64.b64encode(face_picture(cam.i, track)).decode())
             else:
                 threading.Timer(0.2, event, kwargs=dict(event="enroll_failed", cam=cam.i, track=track,
                                                         label=label)).start()

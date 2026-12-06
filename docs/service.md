@@ -4,8 +4,9 @@
 and returns the faces, track IDs, names and zones for every frame, plus a per-second summary of who was where
 (`GET /presence`). It passes an IP camera's video on about a second at a time, and with a camera list
 (`FP_CAMERAS`) it keeps the cameras running with nobody connected. `index.html` is a page for trying it: it shows
-each camera with its boxes and lets you draw zones. Every endpoint and data format is in [api.md](api.md).
-The files are in `fastpipe-dev/live/`.
+each camera with its boxes and lets you draw zones. With a database (`FP_DB`) the faces you name are kept in
+PostgreSQL and loaded into the pipeline each time it starts. Every endpoint and data format is in
+[api.md](api.md). The files are in `fastpipe-dev/live/`.
 
 Tested with recorded clips only, never with a real camera; what was measured is at the end of this page.
 
@@ -87,6 +88,10 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
   every delivered box, detected or Kalman-filled. Where zones overlap, the one drawn last wins.
 - Faces are detected on 10 of the 30 frames per second; the Kalman filter fills the other 20.
 - A name is stored by copying that face's embedding into the gallery on the GPU. Names last until **Stop**.
+- With `FP_DB` and `FP_FACE_KEY`, `fastpipe` hands the stored embedding and its 112x112 picture to the bridge,
+  `faces.py` writes both to PostgreSQL (encrypted, in the recorder's tables), and at every start of `fastpipe` the
+  bridge loads each stored face back into the gallery. The `forget` command removes one. Rules:
+  [api.md](api.md#faces-kept-in-a-database-fp_db).
 - An IP camera skips the browser: `fastpipe` connects to it (RTSP over TCP), decodes its own codec, size and frame
   rate on the GPU, and connects again by itself when the stream drops. Cameras of different sizes share a session.
 - An IP camera's video comes back as the camera encoded it: `fastpipe` writes the compressed frames to a file about
@@ -118,8 +123,9 @@ In `fastpipe-dev/live/`:
 |---|---|---|
 | `start.sh` | Mac | Copy, start and tunnel |
 | `index.html` | browser | The page |
-| `bridge.py` | laptop (WSL) | The service: WebSocket, camera pipes, IP camera commands, video pieces, the camera list, `/presence`, health probes; Python standard library only |
+| `bridge.py` | laptop (WSL) | The service: WebSocket, camera pipes, IP camera commands, video pieces, the camera list, `/presence`, health probes; Python standard library only, unless `FP_DB` is set |
 | `presence.py` | laptop (WSL) | Who was in each camera and zone, second by second; used by `bridge.py` |
+| `faces.py` | laptop (WSL) | The stored faces in PostgreSQL: loads them, writes new ones, deletes forgotten ones; used by `bridge.py` when `FP_DB` is set; needs `psycopg` 3 |
 | `wsl_run.sh` | laptop (WSL) | Stops an old session, starts the bridge |
 | `test/test_client.mjs` | Mac | Check without a browser or a camera |
 | `test/livefeed.py` | laptop (WSL) | Feed a file straight into `fastpipe --live` and print what comes back |
@@ -129,6 +135,8 @@ In `fastpipe-dev/live/`:
 | `test/fake_fastpipe.py` | anywhere | A stand-in for `fastpipe --live` with no GPU: same command line, control lines, events and video pieces |
 | `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`, 52 tests, about 80 seconds) |
 | `test/test_presence.py` | anywhere | Unit tests of `presence.py` (`python3 test/test_presence.py`) |
+| `test/test_faces.py` | anywhere | Tests of the stored faces against the stand-in pipeline (15 tests, about 30 seconds). All but three need `psycopg` and a PostgreSQL at `FP_TEST_DB`, and are skipped without them |
+| `test/faces_run.py` | GPU machine | The same on the real pipeline: names a face, reads its row, stops and starts everything, kills `fastpipe`, forgets the face, and reports each step |
 | `local.env` | Mac | Your `LAPTOP`, `LAPTOP_USER` and, if needed, `LAPTOP_KEY` (not in git) |
 | `screenshot.jpg` | Mac | If present: a picture of the page. Not in git, because it shows faces |
 | `laptop_known_hosts` | Mac | Optional, not in git: the GPU machine's ssh host key, so the Mac's own known-hosts file is not touched |
@@ -224,6 +232,8 @@ Environment variables of `bridge.py`:
 | `FP_MAX_CAMS` | `16` | Most cameras one session may ask for, 1 to 64. Not a number: the bridge does not start |
 | `FP_CAMERAS` | unset | A JSON file with the cameras the service runs by itself: `[{"url": "rtsp://...", "id": "gate", "zones": [...]}]`. Clients then cannot start or stop anything. The file holds camera passwords, so keep it private. The format and the rules are in [api.md](api.md) |
 | `FP_CAMERAS_EDIT` | `0` | `1`, with `FP_CAMERAS`: clients may add and remove cameras, and the bridge writes the file (new file: readable by its owner only). The file may then be missing or `[]` at start. Every change starts the pipeline again. There is no login: whoever can reach the port can change the list |
+| `FP_DB` | unset | A PostgreSQL address: keep the named faces there and load them at every start of the pipeline. Needs `psycopg` 3 and the recorder's migrations ([recorder.md](recorder.md)) |
+| `FP_FACE_KEY` | unset | With `FP_DB`: the secret the faces are encrypted with. Without it nothing is stored or loaded |
 | `FP_RESTART_OK_S` | `60` | Camera list: after a run that returned results this long, the wait before the next start is 2 seconds again |
 | `FP_RTSP_TRANSPORT` | `tcp` | Read by `fastpipe`: how IP camera video travels, for every camera. `udp` was tested on one machine only, where no packet is lost |
 | `FP_START_GRACE_S` | `60` | Seconds a new session may take to send `ready` before `/readyz` fails |
@@ -267,10 +277,10 @@ To try the service and the page with no GPU at all, on any machine: make `FP_BIN
   list (`FP_CAMERAS`) keeps running.
 - Video comes back for IP cameras only, as the camera encoded it. The page needs a browser with `VideoDecoder` for
   that codec; it was tried in Chromium on a Mac only.
-- Names do not survive a restart of the pipeline. Zones set by a client do not survive a restart of the service,
+- Names do not survive a restart of the pipeline, unless `FP_DB` is set. Zones set by a client do not survive a restart of the service,
   except with `FP_CAMERAS_EDIT`, which writes them to the camera list.
 - Adding or removing a camera (`FP_CAMERAS_EDIT`) starts the pipeline again: every camera stops for about 10
-  seconds and names are lost. A camera cannot be changed in place: remove it and add it again.
+  seconds and names are lost (with `FP_DB` they are loaded again). A camera cannot be changed in place: remove it and add it again.
 - The bridge has no login. By default it listens only on the laptop's loopback address, so it is reachable only
   through the ssh tunnel. `FP_HOST` changes the address (see Settings).
 
@@ -309,6 +319,8 @@ On the test laptop (RTX 3060 Laptop), with `test/rtsp_server.py` serving recorde
 | Camera list changed by a client (`FP_CAMERAS_EDIT`), the file missing at start: three cameras added one by one (H.264 720p, H.265 1080p, H.264 1080p), zones set, the first removed | Each change was saved within 0.1 to 2.2 s; every camera gave results again 8.4 to 9.5 s after it. A second camera with a used id was refused. Zones moved with their camera to its new place and were in the file; video came 1.0 s after it was asked for; `/presence` kept the removed camera's records. The file was readable by its owner only, and no address was in the log |
 | The service started again on the file it wrote, nobody connected | Both cameras online and `/presence` filling 15 s later |
 | 48 cameras started at once: the frame rate each is announced with | First container run: 8 of the 48 were "corrected" to a wrong rate (38 instead of 30), because frames were still arriving in a backlog while the rate was measured. After the change (a second measurement has to agree): all 48 announced once at 30 fps, pipeline alone and through the container (29.9 results a second each, GPU 76%, video decoder 90%) |
+| Faces kept in PostgreSQL (`FP_DB`), on a Tesla T4 in the cloud, one stand-in camera, `test/faces_run.py`, 6 December 2026 | A named face was stored with its 112x112 picture, both encrypted (1,092 bytes for the 1,024-byte embedding; opened with the key it had length 1.0000). Service and pipeline stopped and started: the person was named again with the camera's first result, nobody having named them. `fastpipe` killed: the same. `forget`: no result carried the label in the next 6 s and the row was gone. Neither the key nor an embedding was in the service's log |
+| The recorder beside it, on the same database | 4 stays of the named person on the camera, joined to the person row the service had made |
 
 **Memory over time.** In the 15-minute container run the pipeline stayed at 2,216 MB and the service at 27 to 28 MB
 and 25 threads, and the GPU read 1,698 MiB in every one of 29 samples. In the 12-minute run of the pipeline alone
@@ -330,3 +342,6 @@ longer than 15 minutes was made.
   a Mac; on the GPU the commands were sent by a script. `FP_CAMERAS_EDIT` was not run in the container, and not
   with two clients changing the list at once on the GPU, nor with more than three cameras.
 - A run of hours, and more than one viewer taking video at once on the GPU.
+- Stored faces (`FP_DB`): more than one face, a database on another machine or under TLS, a database that goes
+  away while the real pipeline runs (tried with the stand-in pipeline only), the container (its image has no
+  `psycopg`), the test laptop's GPU, and the page.

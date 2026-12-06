@@ -31,7 +31,7 @@ The service is `fastpipe-dev/live/bridge.py` with the `fastpipe` pipeline behind
 1. Open the WebSocket at `ws://<host>:8765/ws`.
 2. Send `start` with the cameras: IP camera addresses, or a number of cameras you will push video for.
 3. Wait for the `ready` event (about 6 seconds: the models load).
-4. For pushed cameras, send video frames. At any time, also send `zones`, `enroll`, `camera` or `video`.
+4. For pushed cameras, send video frames. At any time, also send `zones`, `enroll`, `forget`, `camera` or `video`.
 5. Receive one result message per frame of every camera, and read `GET /presence` for the per-second summary.
 6. Send `stop`, or just close the connection.
 
@@ -208,7 +208,19 @@ with it, and results show `label` 2 wherever the comparison matches.
 | `name` | Optional. The name `GET /presence` lists this person under, up to 60 characters. Without it they are `user_2` |
 
 The service answers with `enrolled`, or with `enroll_failed` if the person left before the face could be taken
-(8 seconds). Stored faces last until the session stops.
+(8 seconds). Stored faces last until the pipeline stops, unless the service keeps them in a database:
+see [Faces kept in a database](#faces-kept-in-a-database-fp_db).
+
+### `forget`
+
+```json
+{"op":"forget","label":2}
+```
+
+Empties person number 2: no face is compared with it any more, its name is dropped, and its row in the database
+is deleted if there is one. Every client gets `{"event":"name","label":2,"name":null}`; a label nobody is stored
+under gets the same answer. A track that carries the label loses it at its next re-check, within a few seconds;
+until then `GET /presence` counts it as a face with no name.
 
 ### `video`
 
@@ -274,13 +286,14 @@ Besides results, the service sends events. An event always has an `event` field;
 | `ready` | `{"event":"ready","cams":2,"w":1280,"h":720,"fps":30,"detect_fps":10}` | The models are loaded: start sending frames |
 | `camera` | `{"event":"camera","cam":0,"state":"online","w":1920,"h":1080,"fps":25,"codec":"h264","detail":""}` | An IP camera changed state. `online`: it is delivering video; `w`, `h` are the size its boxes are in. `offline`: `detail` says why and when the next try is, or `detached` after a `camera` command with `"url": null`. `rejected`: a `camera` command was refused |
 | `zones` | `{"event":"zones","cam":0,"count":2}` | A `zones` command was applied; `count` is how many zones the camera now has |
-| `enrolled` | `{"event":"enrolled","cam":0,"track":7,"label":2}` | The face was stored |
+| `enrolled` | `{"event":"enrolled","cam":0,"track":7,"label":2}` | The face was stored. The face itself (the pipeline adds it to this line) is never passed on |
+| `name` | `{"event":"name","label":2,"name":"Asha"}` | With a database: a stored face was loaded into the pipeline. `"name":null` after `forget`. With a camera list also after `enroll`: see the next section |
 | `enroll_failed` | `{"event":"enroll_failed","cam":0,"track":7,"label":2}` | The face could not be stored within 8 seconds |
 | `log` | `{"event":"log","line":"[engine] ..."}` | A line the pipeline printed. For information only |
 | `stopped` | `{"event":"stopped","code":0}` | The session ended. `code` is the pipeline's exit code, 0 after a `stop`. `reason` is added when another client's `start` ended it. With a camera list: the pipeline ended and is started again in `restart_s` seconds; `reason` says why, and `code` is `null` when the pipeline could not be launched or when a client changed the camera list (`restart_s` is then 0) |
 | `video` | `{"event":"video","cam":0,"state":"on","detail":""}` | The answer to a `video` command; also sent with `off` when the camera in that slot was changed, or the camera list was |
 | `error` | `{"event":"error","message":"..."}` | The message you sent could not be carried out: a `start` that could not start the pipeline, a command with a wrong field, or a message that is not a command. The connection stays open |
-| `session`, `zones_set`, `name`, `cameras_saved` | | Only with a camera list: see the next section |
+| `session`, `zones_set`, `cameras_saved` | | Only with a camera list: see the next section |
 
 ## Cameras the service runs by itself (`FP_CAMERAS`)
 
@@ -316,7 +329,7 @@ What is different from a session a client starts:
   faces by `label`. No address is in it. A camera that has not reported yet is `connecting`; while the pipeline is
   down every camera is `offline` with the detail `the pipeline is not running`. `editable` says whether clients may
   change the list (below).
-- A viewer may send `zones`, `enroll` and `video`. `start`, `stop` and `camera` are answered with `error`, and
+- A viewer may send `zones`, `enroll`, `forget` and `video`. `start`, `stop` and `camera` are answered with `error`, and
   video frames a viewer pushes are ignored.
 - What one viewer sets, all see: a `zones` command is passed on as
   `{"event":"zones_set","cam":0,"zones":[...]}`, and a name that was stored as `{"event":"name","label":2,"name":"Asha"}`.
@@ -324,9 +337,10 @@ What is different from a session a client starts:
   then on; after a run that returned results for 60 seconds (`FP_RESTART_OK_S`) the wait is 2 seconds again. Viewers
   get `{"event":"stopped","code":-9,"restart_s":2,"reason":"..."}` and a new `session` event, then `ready` and the
   `camera` and `zones` events of the new run. The cameras, the zones as last set and the video subscriptions carry over. Stored
-  faces do not, so their names are cleared, and frame numbers and track IDs start again.
-- While the pipeline is down, `zones` and `video` are taken and applied when it is back; `enroll` is answered
-  with `error`.
+  faces do not, so their names are cleared, unless the service keeps them in a database (`FP_DB`, below): then
+  every face is given to the new pipeline, with a `name` event each. Frame numbers and track IDs start again.
+- While the pipeline is down, `zones`, `video` and `forget` are taken and applied when it is back; `enroll` is
+  answered with `error`.
 - Zones set by a client are kept in memory only: after the service itself restarts, the zones are the file's again.
   With `FP_CAMERAS_EDIT` they are written to the file instead.
 - The detector setting is the one for far-away faces (`zoom` 1.0).
@@ -354,8 +368,8 @@ Set `FP_CAMERAS_EDIT=1` as well and the file becomes the service's to write. The
   for each video it was taking, and a new `session` event; then `ready` and the cameras' events, as after any start.
 - A change that is refused is answered with `error` and changes nothing: a bad address or `id`, an `id` already in
   the list, a full list, or a file that cannot be written.
-- The cameras keep their zones. Stored faces go with the pipeline, so their names are cleared, and frame numbers and
-  track IDs start again. Video has to be asked for again.
+- The cameras keep their zones. Stored faces go with the pipeline, so their names are cleared (with `FP_DB` they
+  are loaded again), and frame numbers and track IDs start again. Video has to be asked for again.
 - A slot is a place in the list. Removing a camera moves the ones after it one slot down, and a camera without `id`
   is then reported under its new place. Give every camera an `id`.
 - The file may be missing or hold `[]`. The service then runs nothing (`/readyz`: session `idle`, passing) until the
@@ -364,6 +378,32 @@ Set `FP_CAMERAS_EDIT=1` as well and the file becomes the service's to write. The
 - An address is taken and never given back. To change a camera's address, remove the camera and add it again.
 - **There is no login**: whoever can reach the port can add and remove cameras. Without `FP_CAMERAS_EDIT`, the
   default, `camera_add` and `camera_remove` are answered with `error`.
+
+## Faces kept in a database (`FP_DB`)
+
+Without this, a stored face is lost when the pipeline stops. With `FP_DB` set to a PostgreSQL address and
+`FP_FACE_KEY` to a secret, the service keeps each face in the database the recorder uses
+([recorder.md](recorder.md)) and gives every one back to the pipeline each time it starts.
+
+| Setting | Meaning |
+|---|---|
+| `FP_DB` | The database, for example `postgresql://service:...@127.0.0.1:5432/fastpipe`. Needs the Python package `psycopg` (version 3) and migration `002_faces.sql` (`fastpipe-dev/recorder/migrate.py`). A login in the role `fp_service` is enough |
+| `FP_FACE_KEY` | The secret the faces are encrypted with in the database. Without it nothing is stored or loaded. Keep it: a face stored under another key cannot be opened |
+
+- **What is stored:** for each `enroll` that has a `name`, the embedding the pipeline compares with (512 numbers)
+  and the 112x112 picture it was made from, both encrypted, in `face_templates`. The name is the person's
+  `people.employee_id`; a person not in the table yet is added. A face stored without a name is not kept.
+- **One face per `label` and recogniser.** Storing under a label in use replaces the face. Faces of another
+  recogniser stay in the table and are not loaded, because embeddings of two models do not compare. Faces of
+  people with `active = false` are not loaded.
+- **At each start of the pipeline** every stored face is loaded and clients get one `name` event per face. On the
+  test GPU a person was named again with the camera's first result.
+- **The face never leaves the service:** the `enrolled` event clients get has no embedding and no picture, and
+  neither is logged or written to the audit log.
+- **When the database is away** the service goes on: faces already loaded stay, new ones wait (up to 1000) and are
+  written when it is back. `GET /readyz` reports this under `faces` (below); it does not fail the probe.
+- **A wrong key** (it opens none of the stored faces) turns the store off until the service is started with the
+  right one: nothing is loaded and nothing is stored.
 
 ## `GET /presence`: who is where, second by second
 
@@ -458,6 +498,16 @@ in both cases: `ready`, the names of the `failed` checks, and every check with `
 }
 ```
 
+With `FP_DB`, the body also has `faces`, beside `checks`. It is information and never fails the probe:
+
+```json
+"faces": {"state": "ready", "stored": 12, "waiting": 0, "dropped": 0, "detail": ""}
+```
+
+`state` is `ready`, `connecting` (no answer from the database yet, or it went away), `no key`, `wrong key`, or
+`old tables` (migration 002 has not been run). `stored` counts the faces the pipeline is given, `waiting` the
+changes not written yet, `dropped` the changes that were lost (more than 1000 waiting, or refused by the database).
+
 | Check | Passes when |
 |---|---|
 | `binary` | The pipeline program is there and can be run |
@@ -538,7 +588,9 @@ uses them and the full list of what was tested are in
   except that with `FP_CAMERAS_EDIT` it writes it to the camera list file. It arrives over the WebSocket in the
   clear.
 - Up to 64 faces are detected per frame.
-- Up to 300 stored faces (`label` 0 to 299), and they are forgotten when the session stops.
+- Up to 300 stored faces (`label` 0 to 299). They are forgotten when the pipeline stops, unless `FP_DB` is set.
+- With `FP_DB`: one face per person slot, taken from live video. There is no way yet to add a person from a photo
+  file, and the page has no button for `forget`.
 - The service has no login. By default it listens only on the machine's own loopback address, so it is reachable
   only from that machine or through an ssh tunnel (`start.sh` sets one up). `FP_HOST` changes the address; whoever
   can reach the port can run the pipeline and, with `FP_CAMERAS_EDIT`, change the camera list.
@@ -551,8 +603,8 @@ through three plain channels:
 | Channel | Carries |
 |---|---|
 | One named pipe per camera | Frames in. Each is `FPAU` (4 bytes), the byte count (unsigned 32-bit), the frame number (unsigned 64-bit), then the H.264 access unit. Little-endian |
-| Standard output | The result lines and the `ready`, `camera`, `zones`, `enrolled` and `enroll_failed` events, exactly as shown above, one per line |
-| Standard input | Commands, one per line: `Z <cam> <zones> {<id> <points> x y x y ...}` sets zones, `E <cam> <track> <label>` stores a face, `C <cam> <rtsp address>` reads that camera from the network (`C <cam> -` goes back to its pipe), `V <cam> <0 or 1>` turns that camera's video pieces off or on, `Q` stops (and so does the end of the input) |
+| Standard output | The result lines and the `ready`, `camera`, `zones`, `enrolled` and `enroll_failed` events, as shown above, one per line. `enrolled` also carries the stored face: `emb` (Base64 of the 512 half floats, 1024 bytes) and `img` (Base64 of the `img_w` x `img_h` RGB picture it was made from). `{"event":"face","label":2,"ok":true,"empty":false}` answers a `G` command |
+| Standard input | Commands, one per line: `Z <cam> <zones> {<id> <points> x y x y ...}` sets zones, `E <cam> <track> <label>` stores a face, `G <label> <Base64 of 1024 bytes>` loads one that was stored before (`G <label> -` empties the slot), `C <cam> <rtsp address>` reads that camera from the network (`C <cam> -` goes back to its pipe), `V <cam> <0 or 1>` turns that camera's video pieces off or on, `Q` stops (and so does the end of the input) |
 | Files in the `--live-video` folder | An IP camera's video, about a second per file, in the layout of the binary message above. Each is announced on standard output as `{"event":"video","cam":0,"file":"<path>","seq":510,"n":30,"key":1,"bytes":123456}`; the reader deletes the file, and the pipeline keeps only a camera's newest 4. The bridge never passes this event on, because it holds a path |
 
 `test/live_run.py` is a working example of this; it runs pushed and IP cameras together. `GET /presence` is made by

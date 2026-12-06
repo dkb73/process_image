@@ -269,6 +269,22 @@ class TestUser(Case):
         self.finish(T0)
         self.assertEqual(self.one(T0, cam_id="0")["Users"], ["user_2"])
 
+    def test_a_dropped_row_is_a_face_with_no_name(self):
+        self.p.set_name(2, "zoe")
+        self.p.drop(2)                                  # forgotten: tracks carry the label a little longer
+        self.second(T0, 0, [[face(1, 2), face(2, 5)]] * 2)
+        self.finish(T0)
+        self.assertEqual((self.one(T0)["Users"], self.one(T0)["Unknown"]), (["user_5"], 1))
+        self.p.drop(2, False)                           # a face is stored in the row again, with no name
+        self.second(T0 + 3, 0, [[face(1, 2)]] * 2)
+        self.finish(T0 + 3)
+        self.assertEqual(self.p.records(since=T0 + 3)[0]["Users"], ["user_2"])
+        self.p.drop(2)
+        self.p.set_name(2, "adam")                      # or with a name
+        self.second(T0 + 6, 0, [[face(1, 2)]] * 2)
+        self.finish(T0 + 6)
+        self.assertEqual(self.p.records(since=T0 + 6)[0]["Users"], ["adam"])
+
     def test_settings_do_not_rewrite_finished_seconds(self):
         self.second(T0, 0, [[face(1, 2)]] * 2)
         self.finish(T0)                                 # finished by the clock, though nobody has asked yet

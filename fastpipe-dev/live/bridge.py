@@ -12,6 +12,7 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
              {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach an IP camera while running
              {"op":"zones","cam":i,"zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}
              {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
+             {"op":"forget","label":l}                    the face stored under that label is dropped
              {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of an IP camera
              {"op":"camera_add","url":"rtsp://...","id":"gate"} | {"op":"camera_remove","cam":i}
                                                           change the camera list (only with FP_CAMERAS_EDIT, below)
@@ -46,7 +47,15 @@ FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64), FP_S
 FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S,
 FP_CAMERAS (the camera list of the standing session), FP_CAMERAS_EDIT (set: clients may change that list and the
 bridge writes the file), FP_RESTART_OK_S (see run_standing, default 60),
-FP_WATCH_STDIN (set: stop when the bridge's own input closes; wsl_run.sh sets it).
+FP_WATCH_STDIN (set: stop when the bridge's own input closes; wsl_run.sh sets it),
+FP_DB and FP_FACE_KEY (keep the faces in PostgreSQL: see "Faces" below).
+
+Faces:
+  fastpipe keeps the faces it was given by enroll in GPU memory and loses them when it exits. With
+  FP_DB=<PostgreSQL address> and FP_FACE_KEY=<a secret> the bridge keeps them (faces.py, which needs psycopg 3):
+  every face fastpipe stores is written to the database with its name and the picture it was made from, and every
+  stored face is given back to fastpipe each time it starts, so names outlast a restart of the pipeline, of the
+  bridge and of the machine. Without FP_DB nothing changes and nothing but the standard library is needed.
 The bridge has no login: whoever can reach the port can run the pipeline and read the probes.
 A camera address can carry a password: it goes to fastpipe and nowhere else, not to the log and not to a client.
 """
@@ -96,6 +105,10 @@ CAMERAS_EDIT = STANDING and os.environ.get("FP_CAMERAS_EDIT", "0") not in ("", "
 RESTART_S = (2, 4, 8, 16, 30)                                       # standing session: waits before fastpipe is started
 RESTART_OK_S = float(os.environ.get("FP_RESTART_OK_S", "60"))       # again; the rules are above run_standing()
 LABELS = 300                                                        # enroll stores a face under label 0 to LABELS - 1
+FACES_DB = os.environ.get("FP_DB", "")                              # PostgreSQL address: keep the faces there
+FACE_KEY = os.environ.get("FP_FACE_KEY", "")                        # encrypts the stored faces; no key, no storing
+MODEL = REC[:-5] if REC.endswith(".plan") else REC                  # the recogniser a stored face belongs to
+faces = None                                                        # faces.Faces when FP_DB is set (main)
 VIDEO_MAX = 16 << 20                                                # a video piece of this size or more is not sent
 # A client with this many messages waiting, or this many bytes, is too slow and is closed. The count is 10 seconds
 # of results from every camera slot the bridge allows, at 30 a second, and never less than 2000.
@@ -288,8 +301,9 @@ class Session:
             elif line.startswith('{"event":"camera"'):
                 note = self._camera_event(line)
             elif line.startswith('{"event":"enroll'):
-                name = self._enrolled(line)
-            self.send(line)
+                name, line = self._enrolled(line)
+            if line:
+                self.send(line)
             if name and not self.owner:     # every viewer shows the same name
                 self.send(name)
         if note:
@@ -307,6 +321,18 @@ class Session:
         for cam, subs in sorted(self.video.items()):
             if subs:
                 self.control(f"V {cam} 1")
+        self.load_faces()
+
+    def load_faces(self):
+        """Give fastpipe every stored face, and the clients their names. Runs when fastpipe is ready, and once
+        more if the database answers only after that. The caller holds hub."""
+        if faces is None:
+            return
+        for label, name, row in faces.rows():
+            self.control(f"G {label} {base64.b64encode(row).decode()}")
+            self.names[label] = name
+            presence.set_name(label, name)
+            self.send(json.dumps({"event": "name", "label": label, "name": name}))
 
     def _stderr(self):
         for raw in self.proc.stderr:
@@ -338,18 +364,36 @@ class Session:
 
     def _enrolled(self, line):
         """fastpipe stored a face, or gave up on it. The name that came with the request counts from now on, or is
-        dropped. Returns the name event for the viewers, if there is a name. The caller holds hub."""
+        dropped, and a stored face is kept in the database when there is one. Returns the name event for the
+        viewers, if there is a name, and the line to pass on: fastpipe's without the face itself ("emb", "img"),
+        which goes to the database and to nobody else. The caller holds hub."""
         try:
             m = json.loads(line)
             key = (int(m["cam"]), int(m["track"]), int(m["label"]))
         except (ValueError, KeyError, TypeError):
-            return None
+            return None, None       # not passed on as it is: it may hold a face
+        emb, img = m.pop("emb", None), m.pop("img", None)
+        w, h = m.pop("img_w", 0), m.pop("img_h", 0)
+        line = json.dumps(m, separators=(",", ":"))
         name = self.enrolling.pop(key, None)
-        if not name or m.get("event") != "enrolled":
-            return None
+        if m.get("event") != "enrolled":
+            return None, line
+        presence.drop(key[2], False)        # a row that was forgotten holds somebody again
+        if not name:
+            return None, line
         self.names[key[2]] = name
         presence.set_name(key[2], name)     # the name GET /presence reports for this person
-        return json.dumps({"event": "name", "label": key[2], "name": name})
+        if faces is not None:
+            try:
+                row = base64.b64decode(emb, validate=True)
+                rgb = base64.b64decode(img, validate=True) if img and type(w) is int and type(h) is int else None
+            except (ValueError, TypeError):
+                row = rgb = None
+            if not row:
+                log("this fastpipe does not report the face it stored: the face is not kept. Build fastpipe again")
+            elif not faces.save(key[2], name, row, rgb, w, h):
+                log(f"the face for label {key[2]} is not kept: {faces.status()['detail'] or 'not a gallery row'}")
+        return json.dumps({"event": "name", "label": key[2], "name": name}), line
 
     def _video_piece(self, line):
         """fastpipe wrote about a second of a camera's video to a file. Its bytes go to the clients that take that
@@ -428,6 +472,17 @@ class Session:
             while len(self.enrolling) > 256:        # requests fastpipe never answered
                 del self.enrolling[next(iter(self.enrolling))]
         self.control(f"E {cam} {track} {label}")
+
+    def forget(self, label):
+        """Drop the face stored under `label`: from fastpipe (a track that carries the name loses it at its next
+        check, within a few seconds), from the names, and from the database. The caller holds hub."""
+        if self.alive and self.ready:
+            self.control(f"G {label} -")
+        self.names.pop(label, None)
+        presence.drop(label)                # a track may carry the label a little longer: a face with no name
+        if faces is not None:
+            faces.forget(label)
+        self.send(json.dumps({"event": "name", "label": label, "name": None}))
 
     def set_video(self, client, cam, on):
         """Add a client to those that take the video of camera slot `cam`, or take it out. fastpipe relays a camera's
@@ -1090,7 +1145,10 @@ def readiness():
         "session": check_session(now),
     }
     failed = [name for name, c in checks.items() if not c["ok"]]
-    return {"ready": not failed, "failed": failed, "checks": checks}
+    out = {"ready": not failed, "failed": failed, "checks": checks}
+    if faces is not None:       # not a check: a session runs without the database, it only forgets its faces
+        out["faces"] = faces.status()
+    return out
 
 
 class WS:
@@ -1379,6 +1437,15 @@ def command(client, mine, data):
                     if not s.alive:
                         raise ValueError("the pipeline is not running: it is being started again")
                     s.enroll(cam, track, label, name.strip()[:60] if name else None)
+        elif what == "forget":
+            label = msg.get("label")
+            if type(label) is not int or not 0 <= label < LABELS:
+                raise ValueError(f'"label" is a number from 0 to {LABELS - 1}')
+            with hub:
+                s = current() if STANDING else mine
+                if s is None or not (s.alive or STANDING):
+                    raise ValueError("no session is running: send start first")
+                s.forget(label)
         elif what == "video":
             cam, on = msg.get("cam"), msg.get("on")
             if type(cam) is not int or type(on) is not bool:
@@ -1397,7 +1464,7 @@ def command(client, mine, data):
                 client.send(json.dumps({"event": "video", "cam": cam, "detail": why,
                                         "state": "rejected" if why else "on" if on else "off"}))
         else:
-            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, video, '
+            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, forget, video, '
                              'camera_add and camera_remove')
     except ValueError as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
@@ -1564,7 +1631,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global session
+    global session, faces
     cameras = load_cameras(CAMERAS_FILE) if STANDING else None      # a list that cannot be used ends the bridge here
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
@@ -1573,6 +1640,20 @@ def main():
         log("the bridge has no login: whoever can reach this port can run the pipeline")
     if SELFCHECK:
         threading.Thread(target=run_selfcheck, daemon=True).start()
+    if FACES_DB:
+        try:
+            from faces import Faces     # needs psycopg; only imported when the faces are kept
+        except ImportError as e:
+            sys.exit(f"FP_DB is set, and the Python package psycopg (version 3) is missing: {e}")
+
+        def faces_loaded():             # the database answered after fastpipe was ready: give it the faces now
+            with hub:
+                s = current()
+                if s is not None and s.alive and s.ready and not s.gone:
+                    s.load_faces()
+        faces = Faces(FACES_DB, FACE_KEY, MODEL, log, faces_loaded)
+        log(f"faces are kept in PostgreSQL for the recogniser {MODEL}" if FACE_KEY else
+            "FP_DB is set and FP_FACE_KEY is not: faces are not kept")
     if STANDING:
         # the standing session exists from here on, so a client always finds one; run_standing starts fastpipe
         session = s = standing_session(cameras)

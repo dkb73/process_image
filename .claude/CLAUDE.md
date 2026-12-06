@@ -59,8 +59,16 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   encoded video per file (`--live-video`, format `FPV1`, each frame with the number of its result line), and the
   bridge forwards each file as one binary message to the clients that asked for that camera. The page decodes it
   with WebCodecs and shows it about 1.3 s late with the boxes of the same frame. Nothing is re-encoded.
+- **Faces kept between runs:** with `FP_DB` (PostgreSQL, `psycopg` 3) and `FP_FACE_KEY`, the bridge writes each
+  named face (embedding and 112x112 picture, encrypted with pgcrypto) into the recorder's `face_templates` and
+  loads every one into the pipeline at each start (`fastpipe-dev/live/faces.py`, migration `002_faces.sql`,
+  pipeline control line `G <label> <Base64 row>`). `forget` removes one. Neither the key nor an embedding may
+  reach a log or a client. Run once on a T4 in the cloud on 6 December 2026 with one stand-in camera
+  (`fastpipe-dev/live/test/faces_run.py`); not in the container (no `psycopg` there), not on the laptop, not in
+  the page. No way yet to add a person from a photo file.
 - **Service tests without a GPU:** `fastpipe-dev/live/test/test_bridge.py` runs the bridge against
-  `fake_fastpipe.py` (52 tests, about 80 seconds).
+  `fake_fastpipe.py` (52 tests, about 80 seconds). `test_faces.py` beside it needs a PostgreSQL at `FP_TEST_DB`
+  for most of its 15 tests.
 - **IP cameras were tested only with a stand-in RTSP server** (`fastpipe-dev/live/test/rtsp_server.py`), never with a
   real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. A camera list of
   16 ran 15 minutes in the container with flat memory. The page's video playback was tried only against the
@@ -70,6 +78,10 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.
   Docker restarts a crashed container but not an unhealthy one; `docs/supervision.md` compares the ways
   to fix that. `docs/docker.md` says what has and has not been tested.
+- **Tesla T4:** ran once on a Google Cloud spot instance (Ubuntu 22.04, FFmpeg 4.4, no Docker): 32 stand-in
+  cameras at full rate with the GPU 84% busy. The build covers `75;86` since then. That image's driver lacked
+  `libnvcuvid.so.1` (package `libnvidia-decode-<driver>-server`), without which no H.264 stream decodes. Details:
+  `docs/pipeline.md`.
 - **Test machine:** a Windows 11 laptop with an RTX 3060 Laptop GPU (6 GB), running WSL2 Ubuntu 24.04 with CUDA 12.6
   and TensorRT 10.16. Scripts in `fastpipe/setup` and `fastpipe-dev/tools` carry its paths (`E:\bench`,
   `/root/fastpipe`).

@@ -129,9 +129,13 @@ void launch_track_update_u(const FrameDets* dets, int B, const TickDesc* d, Trac
 // K8 (live mode): copy this tick's delivered rows to dst[frame in tick][row, 0 = newest][track slot]
 void launch_gather_rows(const TickDesc* d, int B, TrackOut out, LiveBox* dst, cudaStream_t s);
 // Enrolment (live mode): if this tick recognised track `tid` of camera `cam`, store its embedding as gallery row
-// `label` and name the track at once. *done is set to 1 when it happened.
-void launch_enroll(const PoolMeta* meta, const int* count, int maxn, const __half* emb, TrackTable tt, int cam,
-                   unsigned tid, __half* gallery, int label, int* done, cudaStream_t s);
+// `label` and name the track at once. *done is set to 1 when it happened. What was stored is also copied to `out`
+// (ENROLL_OUT bytes), so it can be kept outside the pipeline: the gallery row (EMB halfs), then the picture the
+// recogniser was given (REC x REC pixels, 3 bytes each: R, G, B). `rec_in` is this tick's recogniser input.
+constexpr int ENROLL_OUT = EMB * 2 + REC * REC * 3;
+void launch_enroll(const PoolMeta* meta, const int* count, int maxn, const __half* emb, const __half* rec_in,
+                   TrackTable tt, int cam, unsigned tid, __half* gallery, int label, int* done, unsigned char* out,
+                   cudaStream_t s);
 void launch_crop_to_pool(CropPool cp, int max_req, __half* pool_tensor, cudaStream_t s);
 void launch_publish_count(const int* dev_count, int* host_count, cudaStream_t s);
 // valid: optional device-side count; entries >= *valid are ignored (unified pipeline runs a fixed-size batch)

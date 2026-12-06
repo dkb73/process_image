@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.22)
 project(fastpipe LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -7,7 +7,8 @@ set(CMAKE_CUDA_STANDARD 17)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_CUDA_ARCHITECTURES 86)
+# 86: RTX 30 series (the test laptop). 75: Tesla T4 and the RTX 20 series.
+set(CMAKE_CUDA_ARCHITECTURES 75;86)
 
 find_package(CUDAToolkit REQUIRED)
 find_package(PkgConfig REQUIRED)
