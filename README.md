@@ -20,6 +20,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 
 | Document | Content |
 |---|---|
+| [Dashboard UI design](docs/dashboard-ui/design.md) | Screen-by-screen implementation handoff, original wireframes, metric definitions, API dependencies and acceptance examples |
 | [pipeline.md](docs/pipeline.md) | Build and run the pipeline; measured capacity; models and their licences |
 | [system-architecture.html](docs/system-architecture.html) | The whole system in one drawing, and every component: why it is there, what it does, why it was built that way. Open it in a browser. Whoever changes the code updates it |
 | [architecture.md](docs/architecture.md) | Design of the pipeline and its CUDA kernels |
