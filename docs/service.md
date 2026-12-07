@@ -132,15 +132,65 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 ## Result line
 
 ```json
-{"cam":0,"seq":123,"ms":21.4,"det":1,"b":[[x1,y1,x2,y2,track,recognised,label,zone], ...]}
+{"cam":0,"seq":123,"ms":21.4,"det":1,"b":[[x1,y1,x2,y2,track,recognised,label,zone,score], ...]}
 ```
 
 `ms` is time inside the pipeline (frame arrived to result ready). `det` is 1 for a detected frame, 0 for a filled one.
 `recognised` is 0 until the face has been through recognition; `label` is -1 for unknown; `zone` is 0 for no zone.
 
+## Add a person in the browser (`/enroll`)
+
+`http://127.0.0.1:8765/enroll` is the camera page with one more panel, "Add a person". Start the pipeline with a
+camera, type the employee ID and the name, press Begin, look at the camera and turn your head slowly in a circle. A
+ring around the face fills as faces are taken, up to 8.
+
+- The faces are combined into one. The person's gallery row is the mean of the embeddings of all the faces taken,
+  brought back to length 1, so the pipeline's one dot product with it compares a face on a camera with the person
+  as seen from every side that was taken. One row per person: the limit stays 300 people.
+- How: each further face is sent with `"combine": true` under a spare label. The service takes its embedding from
+  the pipeline's answer, writes the new mean into the person's row (`G`), empties the spare row, and keeps the mean
+  in the database with the first face's picture.
+- A further face is taken when the one in view scores under 0.70 against the row and over 0.30: it adds something
+  and is still a clear face. The page has no estimate of the head's angle.
+- Faces stored for that employee ID before are forgotten first. The name goes to `people.name` (needs `FP_DB` and
+  migration 004).
+- The single faces are kept only while the session runs. A person cannot be added to later: do it again.
+- It needs a session this page started, so it does not work while the service runs a fixed camera list.
+- **Tested:** what the page sends and the mean, against the stand-in pipeline and PostgreSQL (`test_faces.py`). On a
+  Tesla T4 on 8 December 2026, in Chrome on a Mac with a laptop webcam and ArcFace R50, the panel took 8 faces each
+  for two people. The browser tab still ran the page from before `combine` was added, so each face got a row of its
+  own. **Not tested:** the combined row from a browser, and whether a combined row raises the match rate on a camera.
+
+## A face from a photo file
+
+`fastpipe/service/enroll_photo.py` stores a person's face from a photo, through the running service. The file's name
+without its ending is the employee ID:
+
+```bash
+python3 fastpipe/service/enroll_photo.py E1001.jpg E1002.png     # or a folder of .jpg, .jpeg and .png files
+```
+
+The pipeline stores a face only from video. So the script makes each photo into a four-second video of that one
+picture (it needs the `ffmpeg` program), posts it with `POST /upload`, plays it as the only camera of a session and
+sends the same `enroll` command the page sends. The face is then kept like any other: in PostgreSQL when the service
+runs with `FP_DB` and `FP_FACE_KEY`, otherwise until the pipeline stops.
+
+- A photo is refused when no face is found, when it shows more than one face (`--largest` takes the largest), or
+  when the face is already known under another name. A person stored already gets the new face in place of the old.
+- `--bridge http://host:port` for a service that is not on `127.0.0.1:8765`.
+- It starts a session of its own. It does not work while the service runs a fixed camera list (`FP_CAMERAS`): start
+  the service without the list, store the faces, start it with the list again. It ends a session somebody else runs.
+- One session per photo, about ten seconds each. The session is started with `"record": false`, so it does not
+  show in `GET /presence` and the recorder writes no stay for the photo.
+- **Tested** on a Mac against the stand-in pipeline (`test_enroll_photo.py`, 5 tests). **Not tested:** the script
+  from the command line against the real pipeline. `POST /people`, which calls it, was run with a real photo on a
+  Tesla T4 ([api.md](api.md#post-people-a-person-from-a-photo)).
+
+The same over HTTP, with the person's name: `POST /people` ([api.md](api.md#post-people-a-person-from-a-photo)).
+
 ## Files
 
-`bridge.py`, `presence.py`, `faces.py` and `index.html` are in `fastpipe/service/` (moved there on 6 December
+`bridge.py`, `presence.py`, `faces.py`, `enroll_photo.py` and `index.html` are in `fastpipe/service/` (moved there on 6 December
 2026). The others are in `fastpipe-dev/live/`:
 
 | File | Runs on | Purpose |
@@ -159,7 +209,9 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 | `test/fake_fastpipe.py` | anywhere | A stand-in for `fastpipe --live` with no GPU: same command line, control lines (`C` with a path, `V` 0 to 2, `N`, `ZN`), events and video pieces. Its drawn pieces (`cam<N>.d<k>.fpv`, codec byte 0x81) hold canned frames with no boxes in them. `FAKE_VIDEO_FAIL=<text>` makes it answer `V <cam> 2` with `video_failed` |
 | `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`), including per-viewer frame results |
 | `test/test_presence.py` | anywhere | Unit tests of `presence.py` (`python3 test/test_presence.py`) |
-| `test/test_faces.py` | anywhere | Tests of the stored faces against the stand-in pipeline (15 tests, about 30 seconds). All but three need `psycopg` and a PostgreSQL at `FP_TEST_DB`, and are skipped without them |
+| `enroll_photo.py` | anywhere with `ffmpeg` | Stores faces from photo files through the running service; Python standard library only |
+| `test/test_enroll_photo.py` | anywhere | Tests of `enroll_photo.py` against the stand-in (5 tests; two need `ffmpeg`) |
+| `test/test_faces.py` | anywhere | Tests of the stored faces against the stand-in pipeline (19 tests, about 40 seconds). All but five need `psycopg` and a PostgreSQL at `FP_TEST_DB`, and are skipped without them |
 | `test/faces_run.py` | GPU machine | The same on the real pipeline: names a face, reads its row, stops and starts everything, kills `fastpipe`, forgets the face, and reports each step |
 | `local.env` | Mac | Your `LAPTOP`, `LAPTOP_USER` and, if needed, `LAPTOP_KEY` (not in git) |
 | `screenshot.jpg` | Mac | If present: a picture of the page. Not in git, because it shows faces |

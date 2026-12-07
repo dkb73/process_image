@@ -295,6 +295,11 @@ void Annotator::draw(const Pending& p, const std::vector<AnnBox>& boxes, const s
         seg(x2, y1, x2, y2, c);
         std::string who = !b.known ? "..." : b.label < 0 ? "Unknown" : ascii(name_of_ ? name_of_(b.label) : std::string());
         if (who.empty()) who = "Person " + std::to_string(b.label);
+        if (b.known && b.score > 0.f) {     // how sure: the cosine similarity to the nearest stored face
+            char sc[16];
+            std::snprintf(sc, sizeof(sc), " %.2f", b.score);
+            who += sc;
+        }
         tag("#" + std::to_string(b.track) + " " + who + (z ? " - " + zone_name(*z) : std::string()), x1,
             y1 - draw_tag_h(sc) - 1, c, z ? white : black);
     }

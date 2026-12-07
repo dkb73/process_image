@@ -1,10 +1,9 @@
 # Recorder: who was where, kept in PostgreSQL
 
 `fastpipe/recorder/recorder.py` reads the service's `GET /presence` every 2 seconds and writes one row per stay
-into PostgreSQL. With it, "where was this person today" and "who came in through the gate" are SQL queries, and the
-answers survive a restart of the service. The same folder holds the tables the dashboard will need (people, face
-templates, cameras, users, recordings), an audit log kept by the database itself, three database roles and a daily
-backup.
+into PostgreSQL. The answers survive a restart of the service. [Person search](#person-search) reads this history
+over HTTP. The same folder holds the tables the dashboard will need (people, face templates, cameras, users,
+recordings), an audit log kept by the database itself, and database roles. A daily backup is set up for development.
 
 The service uses the same database for the faces it knows: with `FP_DB` and `FP_FACE_KEY` it writes each named
 face into `face_templates` and loads them all into the pipeline when it starts
@@ -48,13 +47,37 @@ a login of its own:
 CREATE ROLE recorder  LOGIN PASSWORD '...' IN ROLE fp_recorder;
 CREATE ROLE dashboard LOGIN PASSWORD '...' IN ROLE fp_app;
 CREATE ROLE service   LOGIN PASSWORD '...' IN ROLE fp_service;
+CREATE ROLE person_search LOGIN PASSWORD '...' IN ROLE fp_person_search;
 ```
 
 | Role | May |
 |---|---|
 | `fp_recorder` | Add people and cameras it has not seen; write stays, unknown visits and camera states. No templates, no users, no deleting |
-| `fp_service` | The service (`FP_DB`): add a person it has no row for; read, add and delete face templates. Nothing else |
+| `fp_service` | The service (`FP_DB`): add a person it has no row for and set a person's name; read, add and delete face templates. Nothing else |
 | `fp_app` | Read everything; edit people, templates, zones, cameras, users and recordings; acknowledge alerts; delete stays. It can read the audit log and not change it |
+| `fp_person_search` | Read only the columns needed for lookup, last seen and stays. No writes, templates, snapshots, users or camera URLs |
+
+## Person search
+
+Run `migrate.py` as `postgres` (or the migration user with permission to create roles) to apply
+`003_person_search.sql`, then create the `person_search` login above. Give the search process its DSN in
+`FP_SEARCH_DB` (not the recorder or owner login):
+
+```bash
+pip install -r fastpipe/recorder/requirements.txt
+python3 fastpipe/recorder/person_search.py
+```
+
+From another terminal:
+
+```bash
+curl 'http://127.0.0.1:8766/people/E1001'
+curl 'http://127.0.0.1:8766/people/Alex%20Ng'
+```
+
+`FP_SEARCH_PORT` defaults to `8766`. The service listens on `127.0.0.1` only. It needs PostgreSQL, not the camera
+bridge or a GPU. It has no login of its own for HTTP callers; keep it local, or put it behind an authenticated
+application before giving anyone remote access to location history. See the [API contract](api.md#person-search).
 
 ## What the recorder writes
 
@@ -91,7 +114,8 @@ FROM sightings s
 JOIN people p ON p.id = s.person_id
 JOIN cameras c ON c.id = s.camera_id
 LEFT JOIN zones z ON z.id = c.zone_id
-WHERE p.employee_id = 'E1001' AND s.first_seen >= '2026-12-03' AND s.first_seen < '2026-12-04'
+WHERE p.employee_id = 'E1001'
+  AND s.last_seen > '2026-12-03'::timestamptz AND s.first_seen < '2026-12-04'::timestamptz
 ORDER BY s.first_seen;
 ```
 
@@ -108,15 +132,15 @@ docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
 
 - A dump holds everything, face templates and password hashes included, and any user of the host can read the
   file. Keep the folder private and on another disk.
-- A dump does not hold the roles. On a new server create `fp_recorder`, `fp_app` and the logins first.
+- A dump does not hold the roles. On a new server create the database roles and logins used on the old server first.
 
 ## Limits
 
 - **It is only as good as the recognition.** A person the pipeline does not recognise is counted as an unknown face,
   and most faces are not recognised in practice (see [model-results.md](model-results.md)).
 - No pictures: `/presence` carries none, so the `snapshot` columns stay empty.
-- Faces come from live video only (`enroll`): nothing adds a person from a photo file, and nothing processes a
-  recording. For recordings the tables are ready and the programs are not written.
+- Faces come from live video (`enroll`) or from a photo file
+  ([service.md](service.md#a-face-from-a-photo-file)); a photo's session is not recorded as a stay. Nothing processes a recording. For recordings the tables are ready and the programs are not written.
 - Nothing is ever deleted by age. Snapshots are to be kept 90 days by default; there are none yet.
 - The key that encrypts faces is `FP_FACE_KEY` in the service's environment. It is sent to the database with
   each query (pgcrypto encrypts on the server), so keep the connection on the loopback address or under TLS and
@@ -131,15 +155,18 @@ docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
 
 ## Files
 
-`recorder.py`, `migrate.py`, `migrations/` and `requirements.txt` are in `fastpipe/recorder/`. `docker-compose.yml`
-and `test_recorder.py` are in `fastpipe-dev/recorder/`.
+Runtime code and migrations are in `fastpipe/recorder/`. Docker Compose and the tests are in `fastpipe-dev/recorder/`.
 
 | File | Purpose |
 |---|---|
 | `recorder.py` | The recorder |
+| `person_search.py` | Read-only HTTP lookup for a person's last sighting and today's stays |
 | `migrate.py` | Runs the files of `migrations/` that are new to the database |
 | `migrations/001_init.sql` | Tables, views, audit triggers, roles. A change goes into a new file with the next number |
 | `migrations/002_faces.sql` | For the service's stored faces: `label` and the encrypted picture on `face_templates`, pgcrypto, the role `fp_service` |
+| `migrations/003_person_search.sql` | Read-only column grants for `fp_person_search` |
+| `migrations/004_person_name.sql` | `fp_service` may set `people.name`, for the service's `POST /people` |
 | `docker-compose.yml` | PostgreSQL 17 on the loopback address, and the daily backup |
 | `test_recorder.py` | Tests; need a running PostgreSQL and a superuser (`REC_DB`), work in a schema of their own |
+| `test_person_search.py` | HTTP tests; set `REC_DB` to a test PostgreSQL superuser DSN to run the database and permission tests too |
 | `requirements.txt` | `psycopg` 3 |

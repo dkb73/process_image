@@ -144,6 +144,7 @@ void Pipeline::alloc_gpu_track(int max_cams) {
     CK(cudaMalloc(&tout_.reasons, 5 * sizeof(unsigned long long)));
     CK(cudaMalloc(&tout_.missed, sizeof(unsigned long long)));
     CK(cudaMalloc(&tout_.zone, (size_t)max_cams * OUT_RING * TRK));
+    CK(cudaMalloc(&tout_.score, (size_t)max_cams * OUT_RING * TRK * sizeof(float)));
     cp_.pool = cfg_.pool;
     cp_.margin = cfg_.pool_margin;
     CK(cudaMalloc(&cp_.head, sizeof(unsigned long long)));
@@ -170,6 +171,7 @@ void Pipeline::reset_gpu_track() {
     CK(cudaMemset(tt_.next_tid, 0, max_cams_ * sizeof(unsigned)));
     CK(cudaMemset(tout_.id, 0, (size_t)max_cams_ * OUT_RING * TRK * sizeof(int)));
     CK(cudaMemset(tout_.zone, 0, (size_t)max_cams_ * OUT_RING * TRK));
+    CK(cudaMemset(tout_.score, 0, (size_t)max_cams_ * OUT_RING * TRK * sizeof(float)));
     CK(cudaMemset(tout_.frames, 0, max_cams_ * sizeof(unsigned long long)));
     CK(cudaMemset(tout_.faces, 0, max_cams_ * sizeof(unsigned long long)));
     CK(cudaMemset(tout_.requests, 0, max_cams_ * sizeof(unsigned long long)));
@@ -465,7 +467,8 @@ static bool b64_decode(const std::string& s, unsigned char* out, size_t n) {
     return got == n;
 }
 
-// One JSON line per delivered frame: {"cam","seq","ms","det","b":[[x1,y1,x2,y2,track,known,label,zone],...]}
+// One JSON line per delivered frame: {"cam","seq","ms","det","b":[[x1,y1,x2,y2,track,known,label,zone,score],...]}
+// score: cosine similarity of the face's last recognition to the nearest stored face (0 before the first one)
 void Pipeline::emit_live(DetCtx* c, double now) {
     std::string out;
     char buf[192];
@@ -494,7 +497,7 @@ void Pipeline::emit_live(DetCtx* c, double now) {
                 for (int s = 0; s < TRK; ++s) {
                     const LiveBox& b = row[s];
                     if (b.id) v.push_back(AnnBox{b.box.x, b.box.y, b.box.z, b.box.w, (unsigned)b.id >> 12, (b.id >> 11) & 1,
-                                                 (b.id & 0x7ff) - 1, b.zone});
+                                                 (b.id & 0x7ff) - 1, b.zone, b.score});
                 }
                 ann->push_boxes(it.fid - r, std::move(v));
             }
@@ -506,8 +509,9 @@ void Pipeline::emit_live(DetCtx* c, double now) {
             for (int s = 0; s < TRK; ++s) {
                 const LiveBox& b = row[s];
                 if (!b.id) continue;
-                std::snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,%.1f,%.1f,%u,%d,%d,%d]", first ? "" : ",", b.box.x, b.box.y,
-                              b.box.z, b.box.w, (unsigned)b.id >> 12, (b.id >> 11) & 1, (b.id & 0x7ff) - 1, b.zone);
+                std::snprintf(buf, sizeof(buf), "%s[%.1f,%.1f,%.1f,%.1f,%u,%d,%d,%d,%.2f]", first ? "" : ",", b.box.x, b.box.y,
+                              b.box.z, b.box.w, (unsigned)b.id >> 12, (b.id >> 11) & 1, (b.id & 0x7ff) - 1, b.zone,
+                              b.score);
                 out += buf;
                 first = false;
             }

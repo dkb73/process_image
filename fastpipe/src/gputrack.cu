@@ -384,12 +384,14 @@ __global__ void finalize_output_kernel(const TickDesc* __restrict__ td, TrackTab
             z = __ldg(zm + (size_t)cy * zpitch + cx);
         }
         out.zone[o] = z;
+        out.score[o] = 0.f;
         const unsigned tid = (unsigned)id >> 12;
         const int g = base + s;
         if (tt.alive[g] && (tt.tid[g] & 0xfffffu) == tid) {
             const int known = tt.known[g];
             named += known;
             out.id[o] = (int)(tid << 12) | (known << 11) | ((tt.label[g] + 1) & 0x7ff);
+            if (known) out.score[o] = tt.id_score[g];
         }
     }
     if (boxes) atomicAdd(&st->boxes, boxes);
@@ -407,10 +409,11 @@ __global__ void gather_rows_kernel(const TickDesc* __restrict__ td, TrackOut out
         lb.box = make_float4(0.f, 0.f, 0.f, 0.f);
         lb.id = 0;
         lb.zone = 0;
+        lb.score = 0.f;
         if (r < gap) {
             const size_t o = ((size_t)it.cam * OUT_RING + ring(it.fid - r)) * TRK + s;
             lb.id = out.id[o];
-            if (lb.id) { lb.box = out.box[o]; lb.zone = out.zone[o]; }
+            if (lb.id) { lb.box = out.box[o]; lb.zone = out.zone[o]; lb.score = out.score[o]; }
         }
         dst[((size_t)blockIdx.x * LIVE_ROWS + r) * TRK + s] = lb;
     }

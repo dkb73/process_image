@@ -246,8 +246,9 @@ service runs as. The format and what clients may then do are in
   `video` capability adds the driver's `libnvidia-encode.so.1`. Nothing was added to the image for it.
 - **In the runtime image:** the CUDA runtime library, FFmpeg's libraries, Python for the bridge, `tini`, the
   `fastpipe` binary, `build_engines.sh`, `bridge.py`, `presence.py`, `index.html`, `entrypoint.sh` and
+  (added 8 December 2026 for `POST /people`) `enroll_photo.py`, the `ffmpeg` program and `python3-psycopg`,
   `healthcheck.py`. No compiler, no headers, no models, no engines.
-  Of the 662 MB, 225 MB is Python, `tini` and FFmpeg's libraries, 162 MB the CUDA base, 88 MB Ubuntu, and 1 MB the
+  The sizes are from before those three were added and were not measured again. Of the 662 MB, 225 MB is Python, `tini` and FFmpeg's libraries, 162 MB the CUDA base, 88 MB Ubuntu, and 1 MB the
   pipeline.
 - **User:** the service runs as `fastpipe` (uid 10001), not root. A bind-mounted engines folder must be writable by
   that uid; the named volume in the Compose file already is.
@@ -334,7 +335,12 @@ client rounds it to the other side; this was not verified.
   `/readyz` 200, an upload, a three-camera session with drawn video, and the page in a browser all worked. The
   image was not rebuilt with the current service files in it, and Docker's health state and Compose were not
   looked at for that build.
-- **Stored faces (`FP_DB`).** The image has no `psycopg`, so the service does not start in it with `FP_DB` set.
+- **The image as the Dockerfile now builds it.** On 8 December 2026 the image was built on a Tesla T4 from the
+  Dockerfile with `ffmpeg` and `enroll_photo.py` in it and the current pipeline and service code (`TENSORRT=host`,
+  no error). `python3-psycopg` was then added as a layer on top, and in that image the service started with
+  `FP_DB`, stored faces and loaded them, with EdgeFace-S and with ArcFace R50 (the entry script built the R50
+  engine in about three minutes). `python3-psycopg` is in the Dockerfile since: that build was not run. Not tried
+  in it: `POST /people`, Compose, Docker's health state.
 - **Podman and the Quadlet file** in [supervision.md](supervision.md).
 
 ## Notes from the test machine

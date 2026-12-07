@@ -78,6 +78,7 @@ struct CropPool {
 struct TrackOut {
     float4* box;                   // [ncam][OUT_RING][TRK]
     int* id;                       // [ncam][OUT_RING][TRK]: track id << 12 | (label + 1), 0 = empty
+    float* score;                  // [ncam][OUT_RING][TRK]: the track's last recognition score (K7 writes it)
     unsigned long long* frames;    // per camera: output frames written
     unsigned long long* faces;     // per camera: detected faces
     unsigned long long* requests;  // per camera: recognitions queued
@@ -92,6 +93,7 @@ struct LiveBox {
     float4 box;                    // x1, y1, x2, y2 in frame pixels
     int id;                        // track id << 12 | known << 11 | (label + 1); 0 = empty
     int zone;
+    float score;                   // similarity of the track's last recognition to its best gallery row; 0: none yet
 };
 
 // ---- unified pipeline ("one giant pipeline"): everything that changes from batch to batch is read from device

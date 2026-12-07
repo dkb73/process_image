@@ -14,20 +14,24 @@ Not covered here: the real pipeline (that a row given back with G matches the sa
 answers only after the pipeline is ready, a database on another machine.
 """
 import base64
+import http.client
 import json
 import os
+import shutil
 import signal
 import struct
+import subprocess
 import sys
 import unittest
 import urllib.parse
+import urllib.request
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "fastpipe", "recorder"))      # migrate.py
 import fake_fastpipe as fake  # noqa: E402
-from test_bridge import GATE, LOBBY, Bridge, event, result, until  # noqa: E402
+from test_bridge import GATE, LOBBY, Bridge, bridge, event, result, until  # noqa: E402
 
 DB = os.environ.get("FP_TEST_DB", "postgresql://postgres:postgres@127.0.0.1:5432/fastpipe")
 KEY = "a key for the tests"
@@ -121,7 +125,7 @@ class WithDatabase(unittest.TestCase):
         self.conn = psycopg.connect(DB, autocommit=True)
         self.conn.execute(f"CREATE SCHEMA {self.schema}")
         self.conn.execute(f"SET search_path TO {self.schema}")
-        self.assertEqual(migrate.apply(self.conn), ["001_init.sql", "002_faces.sql"])
+        self.assertEqual(migrate.apply(self.conn), ["001_init.sql", "002_faces.sql", "003_person_search.sql", "004_person_name.sql"])
         self.crypt = self.conn.execute("SELECT n.nspname FROM pg_extension e JOIN pg_namespace n "
                                        "ON n.oid = e.extnamespace WHERE e.extname = 'pgcrypto'").fetchone()[0]
         # the bridge's own connections work in the same schema
@@ -384,9 +388,128 @@ class Role(WithDatabase):
         self.assertEqual(self.opened("template", 3), b"r" * 1024)
         store._write(self.conn, ("forget", 3))
         self.assertEqual(self.stored(), [(4, "E9", MODEL)])
-        self.refused(["UPDATE people SET name = 'x'", "DELETE FROM people", "UPDATE face_templates SET label = 9",
+        self.conn.execute("UPDATE people SET name = name")         # migration 004: the name, and only the name
+        self.refused(["UPDATE people SET active = false", "UPDATE people SET employee_id = 'x'", "DELETE FROM people",
+                      "UPDATE face_templates SET label = 9",
                       "SELECT * FROM users", "SELECT * FROM audit_log", "SELECT * FROM sightings",
                       "DELETE FROM cameras", "TRUNCATE face_templates"])
+
+
+def add_person(port, photo, who=None, name=None, query="", header=True):
+    """POST /people; returns (status, JSON answer)."""
+    h = {"X-FP-Upload": "1"} if header else {}
+    if who is not None:
+        h["X-FP-Employee-Id"] = urllib.parse.quote(who)
+    if name is not None:
+        h["X-FP-Person-Name"] = urllib.parse.quote(name)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    try:
+        c.request("POST", "/people" + query, body=photo, headers=h)
+        r = c.getresponse()
+        return r.status, json.loads(r.read())
+    finally:
+        c.close()
+
+
+def a_photo():
+    """A PNG file made by ffmpeg, or None without ffmpeg."""
+    if not shutil.which("ffmpeg"):
+        return None
+    made = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240", "-frames:v", "1",
+                           "-f", "image2pipe", "-c:v", "png", "-"], stdout=subprocess.PIPE)
+    return made.stdout if made.returncode == 0 and made.stdout.startswith(b"\x89PNG") else None
+
+
+class PeopleRefused(unittest.TestCase):
+    """POST /people where it stops before any photo is read: runs anywhere."""
+
+    def test_no_database_no_header_fixed_list(self):
+        b = Bridge()
+        try:
+            self.assertEqual(add_person(b.port, b"x", "E1", "A", header=False)[0], 403)
+            self.assertEqual(add_person(b.port, b"x", "E1", "A")[0], 503)       # no FP_DB: nowhere to keep a person
+        finally:
+            b.close()
+        b = Bridge(cameras=[{"url": GATE}])
+        try:
+            self.assertEqual(add_person(b.port, b"x", "E1", "A")[0], 409)
+        finally:
+            b.close()
+
+
+@unittest.skipIf(NO_DB, NO_DB)
+class People(WithDatabase):
+    """POST /people with the stand-in pipeline, which shows two faces in whatever it is given."""
+
+    def test_person_from_a_photo(self):
+        photo = a_photo()
+        if photo is None:
+            self.skipTest("needs an ffmpeg that writes PNG")
+        b = Bridge(env={"FP_DB": self.dsn, "FP_FACE_KEY": KEY})
+        self.bridges.append(b)
+        until(lambda: self.faces(b)["state"] == "ready")
+        self.assertEqual(add_person(b.port, photo, "E1001")[0], 400)                    # no name
+        self.assertEqual(add_person(b.port, photo, "E1001", "x" * 201)[0], 400)
+        self.assertEqual(add_person(b.port, b"GIF89a....", "E1001", "Alex Ng")[0], 415)
+        status, r = add_person(b.port, photo, "E1001", "Alex Ng")
+        self.assertEqual(status, 422)                                                   # two faces
+        self.assertIn("2 faces", r["error"])
+        self.assertEqual(self.rows("SELECT count(*) FROM people"), [(0,)])
+        status, r = add_person(b.port, photo, "E1001", "Zoë Ng", "?largest=1")
+        self.assertEqual((status, r), (200, {"employee_id": "E1001", "name": "Zoë Ng", "label": 0}))
+        until(lambda: self.rows("SELECT employee_id, name FROM people") == [("E1001", "Zoë Ng")])
+        self.assertEqual(self.stored(), [(0, "E1001", MODEL)])
+        self.assertEqual(len(self.opened("template", 0)), 1024)
+        # the same person again: the name is replaced, the face stays in its row
+        self.assertEqual(add_person(b.port, photo, "E1001", "Zoe Ng", "?largest=1")[1]["label"], 0)
+        until(lambda: self.rows("SELECT employee_id, name FROM people") == [("E1001", "Zoe Ng")])
+        self.assertEqual(self.stored(), [(0, "E1001", MODEL)])
+        # the stand-in shows the same face in every video: it is known now, so nobody else gets it
+        status, r = add_person(b.port, photo, "E1002", "Pat Lee", "?largest=1")
+        self.assertEqual(status, 422)
+        self.assertIn("another name", r["error"])
+        self.assertEqual(self.rows("SELECT count(*) FROM people"), [(1,)])
+        self.assertNotIn("Ng", b.log())                                                 # no name in the log
+        self.assertNotIn("E1001", b.log())
+
+
+@unittest.skipIf(NO_DB, NO_DB)
+class SeveralFaces(WithDatabase):
+    """What the page's "Add a person" sends: faces of one person, combined into one gallery row."""
+
+    def test_combine(self):
+        one = struct.pack("<512e", *([1.0] + [0.0] * 511))
+        two = struct.pack("<512e", *([0.0, 1.0] + [0.0] * 510))
+        mean = struct.unpack("<512e", bridge.combine([one, two]))
+        self.assertAlmostEqual(mean[0], 0.5 ** 0.5, places=3)
+        self.assertAlmostEqual(sum(v * v for v in mean), 1.0, places=3)     # length 1: a dot product is a cosine
+        self.assertEqual(bridge.combine([one]), one)
+        self.assertEqual(len(bridge.combine([fake.face_row(0, 1), fake.face_row(1, 2)])), 1024)     # any bytes
+
+    def test_one_person_one_row(self):
+        b = self.bridge()
+        v = b.viewer()
+        v.wait(result(1), 15)
+        say = {"op": "enroll", "name": "E7", "combine": True}
+        v.raw(json.dumps(dict(say, cam=0, track=1, label=4, person_name=" Asha Rao ")))
+        first = v.wait(event("enrolled", cam=0, track=1, label=4))
+        self.assertNotIn("into", first)
+        v.raw(json.dumps(dict(say, cam=1, track=2, label=5)))
+        second = v.wait(event("enrolled", cam=1, track=2, label=5))
+        self.assertEqual((second["into"], second["combined"]), (4, 2))
+        mean = bridge.combine([fake.face_row(0, 1), fake.face_row(1, 2)])
+        until(lambda: self.stored() == [(4, "E7", MODEL)] and self.opened("template", 4) == mean)
+        self.assertEqual(self.opened("image", 4)[:4], b"\x89PNG")           # the first face's picture is kept
+        self.assertEqual(self.rows("SELECT employee_id, name FROM people"), [("E7", "Asha Rao")])
+        with open(b.ctl) as f:
+            control = f.read().splitlines()
+        self.assertIn("G 4 " + base64.b64encode(mean).decode(), control)    # the pipeline has the combined row
+        self.assertIn("G 5 -", control)                                     # and the spare one is empty again
+        enroll(v, 0, 1, 6, "E8")                                            # without "combine": a row of its own
+        until(lambda: self.stored() == [(4, "E7", MODEL), (6, "E8", MODEL)])
+        with urllib.request.urlopen(f"http://127.0.0.1:{b.port}/enroll", timeout=10) as r:
+            self.assertIn(b'id="guided"', r.read())
+        self.assertNotIn("Asha", b.log())
 
 
 class Png(unittest.TestCase):

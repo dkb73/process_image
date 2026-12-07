@@ -12,7 +12,7 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 
 | Folder | Content |
 |---|---|
-| [`fastpipe/`](fastpipe/) | The code that runs on site: the pipeline (`src/`, build file, `setup/`), the service and its camera page (`service/`), the recorder and database migrations (`recorder/`) |
+| [`fastpipe/`](fastpipe/) | The code that runs on site: the pipeline (`src/`, build file, `setup/`), the service and its camera page (`service/`), the recorder, person search and database migrations (`recorder/`) |
 | [`fastpipe-dev/`](fastpipe-dev/) | Everything else: the service's start scripts and tests (`live/`), the Docker files (`deploy/`), the detector's model file (`models/`), PostgreSQL for the recorder and its tests (`recorder/`), the model comparison (`benchmarks/`), measuring and checking scripts (`tools/`) |
 | [`docs/`](docs/) | Every document |
 
@@ -25,8 +25,8 @@ pass the one-second rule. **Tested with recorded clips only, never with a real c
 | [system-architecture.html](docs/system-architecture.html) | The whole system in one drawing, and every component: why it is there, what it does, why it was built that way. Open it in a browser. Whoever changes the code updates it |
 | [architecture.md](docs/architecture.md) | Design of the pipeline and its CUDA kernels |
 | [service.md](docs/service.md) | The camera service and its test page: how to run it, settings, limits, what was measured |
-| [api.md](docs/api.md) | The service's endpoints and data formats, health probes and stored faces included |
-| [recorder.md](docs/recorder.md) | Keep who was where in PostgreSQL, and the faces the service knows: tables, views, roles, how to run it, limits |
+| [api.md](docs/api.md) | Camera service endpoints and formats, and the separate person search API |
+| [recorder.md](docs/recorder.md) | Keep who was where in PostgreSQL: recorder, person search, stored faces, tables and roles |
 | [docker.md](docs/docker.md) | Run the service in a container; what was and was not tested |
 | [supervision.md](docs/supervision.md) | Ways to get an unhealthy container restarted, and monitoring |
 | [model-results.md](docs/model-results.md) | Comparison of 17 detectors and 14 recognisers, and the recogniser choice |

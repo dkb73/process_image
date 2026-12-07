@@ -34,6 +34,7 @@ struct AnnBox {
     int known;                  // 0: recognition has not looked at this face yet
     int label;                  // gallery row, -1: nobody known
     int zone;                   // zone label under the box, 0: none
+    float score;                // similarity to the nearest stored face at the last recognition, 0: none
 };
 
 class Annotator {

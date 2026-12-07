@@ -5,6 +5,7 @@ Browser --WebSocket--> bridge --one pipe per camera--> fastpipe --stdout JSON li
 IP camera --RTSP--> fastpipe (the bridge only passes the address on)
 
   GET /            the test page (index.html)
+  GET /enroll      the same page with "Add a person": several faces of one person, taken while the head turns
   GET /clips       JSON list of test clips on the laptop
   GET /clip/<name> one test clip (byte ranges supported)
   GET /ws          WebSocket
@@ -12,10 +13,18 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
              A source is null (frames are pushed), an address, or an object with "id" (optional) and one of "url",
              "clip" (the name of a file in FP_CLIPS: {"clip":"door.mp4"}) or "upload" (an id POST /upload gave:
              {"upload":"<32 hex>.mp4"}). The pipeline plays a clip or an upload as a camera and starts it again at its end.
+             "record":false keeps the session out of GET /presence (enroll_photo.py: a photo is not a visit).
              {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach a camera while running
                                                           (or "clip":... / "upload":... in place of "url")
              {"op":"zones","cam":i,"zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}
              {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
+                                                          "person_name":"Asha Rao" (optional, with FP_DB): the person's
+                                                          name in the database, where "name" is the employee ID
+                                                          "combine":true (optional): a later face of the same "name",
+                                                          sent with another free label, is not kept as a row of its
+                                                          own: the person's row becomes the mean of all their faces,
+                                                          and "enrolled" then carries "into" (that row) and "combined"
+                                                          (how many faces are in it)
              {"op":"forget","label":l}                    the face stored under that label is dropped
              {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of a camera (see FP_VIDEO)
              {"op":"results","on":true|false}             take, or stop taking, frame-result JSON on this socket
@@ -43,6 +52,15 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
                    session uses all of them (otherwise the oldest one no session uses is deleted to make room). 400 for
                    an empty body, a bad length or a body that ends early. An upload is deleted when the session that uses
                    it ends, and everything left in <FP_PIPES>/uploads is deleted when the bridge starts.
+  POST /people     add a person from a photo: the body is a JPEG or PNG file (at most 10 MB) that shows one face. Headers:
+                   X-FP-Upload: 1 (required, as for /upload), Content-Length, X-FP-Employee-Id (1 to 60 characters) and
+                   X-FP-Person-Name (1 to 200), both percent-encoded UTF-8. ?largest=1 takes the largest face of several.
+                   The bridge makes the photo into a short video (the ffmpeg program), plays it in a session of its own
+                   and stores the face found in it (enroll_photo.py), then writes the name to the database.
+                   Answer {"employee_id":...,"name":...,"label":n}. 422 with the reason when the photo is not used (no
+                   face, several faces, a face already known under another name). 409 when the service runs a standing
+                   session (FP_CAMERAS) or a session is running. 503 without a ready face store (FP_DB, FP_FACE_KEY) or
+                   without ffmpeg. 400, 403, 411, 413, 415 as for /upload. Needs migration 004 of fastpipe/recorder.
   GET /config      what the page may rely on before it starts a session:
                    {"video":"drawn"|"raw","uploads":true|false,"upload_max_mb":512,"standing":true|false}
                    (uploads is false when the service runs a standing session)
@@ -133,6 +151,8 @@ UPLOAD_MAX_MB = float(os.environ.get("FP_UPLOAD_MAX_MB", "512"))
 if UPLOAD_MAX_MB == int(UPLOAD_MAX_MB):
     UPLOAD_MAX_MB = int(UPLOAD_MAX_MB)
 UPLOAD_MAX = int(UPLOAD_MAX_MB * (1 << 20))
+PHOTO_MAX = 10 << 20                                            # largest POST /people body
+people_lock = threading.Lock()
 UPLOAD_KEEP = 8                                                 # stored uploads at most
 UPLOAD_EXTS = ("mp4", "m4v", "mov", "mkv", "webm", "ts", "h264", "h265")
 UPLOAD_ID = re.compile(r"[0-9a-f]{32}\.(?:" + "|".join(UPLOAD_EXTS) + ")")
@@ -181,6 +201,20 @@ def no_address(text):
 
 
 VIDEO_MODE = 2 if VIDEO == "drawn" else 1       # the mode of "V <cam> <mode>": 2 boxes drawn in, 1 the camera's own video
+
+
+def combine(rows):
+    """One gallery row for several faces of one person: the mean of their embeddings, at length 1 again, so that
+    one dot product with it is the cosine similarity to the person. `rows` are gallery rows (512 half floats)."""
+    total = [0.0] * 512
+    for row in rows:
+        for i, v in enumerate(struct.unpack("<512e", row)):
+            if math.isfinite(v):
+                total[i] += v
+    norm = math.sqrt(sum(v * v for v in total))
+    if not norm:
+        return rows[0]
+    return struct.pack("<512e", *(v / norm for v in total))
 
 
 def name_line(label, name):
@@ -318,8 +352,10 @@ class Session:
     started it, or to nobody: that is the standing session (FP_CAMERAS), which every client watches and which gets a
     new Session each time fastpipe is started again."""
 
-    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None, fresh=True):
+    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None, fresh=True, record=True):
         self.cams = cams
+        self.record = record        # False (start's "record": false): nothing of it reaches GET /presence, and
+                                    # /readyz does not list its cameras. A photo that is stored is not a visit
         self.owner = owner          # the Client that started it and gets its output; None: every client gets it
         self.zoom = zoom
         self.sources = sources
@@ -342,10 +378,12 @@ class Session:
         self.video = prev.video if prev else {}     # camera slot -> the clients that take its video
         self.names = {}                             # label -> the name given with an enroll that succeeded
         self.enrolling = {}                         # (cam, track, label) -> name: fastpipe has not answered yet
+        self.combining = set()                      # those of them whose face joins the person's other faces
+        self.combined = {}                          # name -> {"label", "rows", "pic"}: the faces behind one gallery row
         self.restarts = prev.restarts + 1 if prev else 0
         self.t_next = None          # standing session: fastpipe is down until then (monotonic), because of `why`
         self.why = ""
-        if prev is None and fresh:
+        if prev is None and fresh and record:
             presence.reset()        # a new session: its seconds start empty
             for i, cid in enumerate(self.ids):
                 presence.set_camera(i, cid)
@@ -430,7 +468,8 @@ class Session:
             self.t_out = now
             self.results_out += 1
             self.t_wait = None
-            presence.feed(line, time.time())
+            if self.record:
+                presence.feed(line, time.time())
             return self.send(line, frame_result=True)
         if line.startswith('{"event":"video"'):
             return self._video_piece(line)      # never passed on: the line holds a path on this machine
@@ -569,11 +608,34 @@ class Session:
         w, h = m.pop("img_w", 0), m.pop("img_h", 0)
         line = json.dumps(m, separators=(",", ":"))
         name = self.enrolling.pop(key, None)
+        join = key in self.combining
+        self.combining.discard(key)
         if m.get("event") != "enrolled":
             return None, line
         presence.drop(key[2], False)        # a row that was forgotten holds somebody again
         if not name:
             return None, line
+        if join:
+            try:
+                row = base64.b64decode(emb, validate=True)
+                rgb = base64.b64decode(img, validate=True) if img and type(w) is int and type(h) is int else None
+            except (ValueError, TypeError):
+                row = rgb = None
+            c = self.combined.get(name)
+            if row and len(row) == 1024 and c and c["label"] != key[2]:
+                # One more face of a person who has a row: the row becomes the mean of all of them, and the row
+                # fastpipe just wrote was only the way to get this face's embedding out of it.
+                c["rows"] = (c["rows"] + [row])[-32:]
+                mean = combine(c["rows"])
+                self.control(f"G {c['label']} {base64.b64encode(mean).decode()}")
+                self.control(f"G {key[2]} -")
+                presence.drop(key[2])       # the track carries the emptied row until its next check: no name
+                if faces is not None:
+                    faces.save(c["label"], name, mean, *c["pic"])
+                m["into"], m["combined"] = c["label"], len(c["rows"])
+                return None, json.dumps(m, separators=(",", ":"))
+            if row and len(row) == 1024:
+                self.combined[name] = {"label": key[2], "rows": [row], "pic": (rgb, w, h)}
         self.names[key[2]] = name
         self.control(name_line(key[2], name))
         presence.set_name(key[2], name)     # the name GET /presence reports for this person
@@ -661,11 +723,13 @@ class Session:
         if not self.owner:
             self.send(json.dumps({"event": "zones_set", "cam": cam, "zones": zones}))
 
-    def enroll(self, cam, track, label, name):
+    def enroll(self, cam, track, label, name, join=False):
         """Ask fastpipe to store the face of a track under `label`. The name is kept until fastpipe answers: it
         counts only if the face was stored (_enrolled). The caller holds hub."""
         if name:
             self.enrolling[(cam, track, label)] = name
+            if join:
+                self.combining.add((cam, track, label))
             while len(self.enrolling) > 256:        # requests fastpipe never answered
                 del self.enrolling[next(iter(self.enrolling))]
         self.control(f"E {cam} {track} {label}")
@@ -677,6 +741,7 @@ class Session:
             self.control(f"G {label} -")
             self.control(f"N {label} -")
         self.names.pop(label, None)
+        self.combined = {n: c for n, c in self.combined.items() if c["label"] != label}
         presence.drop(label)                # a track may carry the label a little longer: a face with no name
         if faces is not None:
             faces.forget(label)
@@ -1272,7 +1337,7 @@ def check_session(now):
     # network cameras, without their addresses (those may carry passwords). An offline camera does not fail the probe:
     # restarting the service would not bring a camera back.
     r["cameras"] = [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or {"state": "connecting"}))
-                    for i, u in enumerate(s.urls) if u]
+                    for i, u in enumerate(s.urls) if u and s.record]
     proc, t_next = s.proc, s.t_next
     if proc is None:        # the standing session while fastpipe is not running
         if t_next is None:
@@ -1573,7 +1638,7 @@ def _start(client, mine, msg, claims):
     if SELFCHECK:                   # and the start-up self-check finishes first
         selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
     try:
-        new = Session(cams, client, zoom, sources)
+        new = Session(cams, client, zoom, sources, record=msg.get("record") is not False)
         new.launch()
     except (OSError, ValueError, TypeError, OverflowError) as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
@@ -1663,7 +1728,11 @@ def command(client, mine, data):
                         raise ValueError('"name" is text')
                     if not s.alive:
                         raise ValueError("the pipeline is not running: it is being started again")
-                    s.enroll(cam, track, label, name.strip()[:60] if name else None)
+                    s.enroll(cam, track, label, name.strip()[:60] if name else None, msg.get("combine") is True)
+                    person = msg.get("person_name")
+                    if name and isinstance(person, str) and person.strip() and faces is not None:
+                        # ponytail: written even if this face is then not stored; POST /people writes it after
+                        faces.person(name.strip()[:60], person.strip()[:200])
         elif what == "forget":
             label = msg.get("label")
             if type(label) is not int or not 0 <= label < LABELS:
@@ -1768,11 +1837,72 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _people(self):
+        """POST /people: see the top of this file. Nothing here holds hub."""
+        if self.headers.get("X-FP-Upload") != "1":
+            return self._json(403, {"error": "the request needs the header X-FP-Upload: 1"})
+        if STANDING:
+            return self._json(409, {"error": "this service runs a fixed list of cameras (FP_CAMERAS): start it without "
+                                             "the list to add people from photos"})
+        if faces is None or faces.status()["state"] != "ready":
+            return self._json(503, {"error": "people are kept in the database, and it is not ready (FP_DB, FP_FACE_KEY; "
+                                             "GET /readyz says more)"})
+        if not shutil.which("ffmpeg"):
+            return self._json(503, {"error": "the ffmpeg program is not installed on the server"})
+        try:
+            who = urllib.parse.unquote(self.headers.get("X-FP-Employee-Id") or "", errors="strict")
+            name = urllib.parse.unquote(self.headers.get("X-FP-Person-Name") or "", errors="strict")
+        except UnicodeDecodeError:
+            who = name = ""
+        if not (0 < len(who) <= 60 and 0 < len(name) <= 200 and who.isprintable() and name.isprintable()
+                and who == who.strip() and name == name.strip()):
+            return self._json(400, {"error": "X-FP-Employee-Id (1 to 60 characters) and X-FP-Person-Name (1 to 200) are "
+                                             "needed, percent-encoded UTF-8"})
+        try:
+            size = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._json(411, {"error": "the request needs a Content-Length (the photo's size)"})
+        if not 0 < size <= PHOTO_MAX:
+            return self._json(413 if size > 0 else 400, {"error": f"the photo is 1 byte to {PHOTO_MAX >> 20} MB"})
+        self.connection.settimeout(60)
+        try:
+            photo = self.rfile.read(size)
+        except (socket.timeout, ConnectionError):
+            photo = b""
+        finally:
+            self.connection.settimeout(None)
+        if len(photo) != size:
+            return self._json(400, {"error": "the body ended before Content-Length bytes"})
+        ext = ".jpg" if photo.startswith(b"\xff\xd8\xff") else ".png" if photo.startswith(b"\x89PNG\r\n\x1a\n") else None
+        if not ext:
+            return self._json(415, {"error": "the photo must be a JPEG or a PNG file"})
+        import enroll_photo         # standard library only; it talks to this service like any client
+        with people_lock:           # one at a time: each one runs a session of its own
+            s = current()
+            if s is not None and s.alive:
+                return self._json(409, {"error": "a session is running: stop it first"})
+            with tempfile.TemporaryDirectory(prefix="fpperson") as d:
+                path = os.path.join(d, "photo" + ext)
+                with open(path, "wb") as f:
+                    f.write(photo)
+                try:
+                    label = enroll_photo.enroll("127.0.0.1" if HOST == "0.0.0.0" else HOST, PORT, path, who,
+                                                "largest=1" in self.path.partition("?")[2].split("&"))
+                except enroll_photo.Refused as e:
+                    return self._json(422, {"error": str(e)})
+                except (OSError, SystemExit) as e:
+                    return self._json(500, {"error": f"the photo could not be processed ({type(e).__name__})"})
+            faces.person(who, name)     # after the face: faces.py made the person's row with it
+        log("a person was added from a photo")
+        return self._json(200, {"employee_id": who, "name": name, "label": label})
+
     def do_POST(self):
         """POST /upload: see the top of this file. The body may stay unread when a request is refused, so the
         connection always ends after the answer. Nothing here holds hub."""
         global uploads_busy
         self.close_connection = True
+        if self.path.split("?")[0] == "/people":
+            return self._people()
         if self.path.split("?")[0] != "/upload":
             return self._json(404, {"error": "not found"})
         if self.headers.get("X-FP-Upload") != "1":
@@ -1871,7 +2001,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "since is a number of seconds since 1970 (UTC)"})
             return self._json(200, presence.records(since, q.get("cam", [None])[0], q.get("zone", [None])[0]))
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/enroll"):       # /enroll: the same page, with "Add a person" open
             return self._file(os.path.join(HERE, "index.html"), "text/html; charset=utf-8")
         if path == "/clips":
             try:
