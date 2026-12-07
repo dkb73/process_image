@@ -236,7 +236,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-h" x="105" y="536" text-anchor="middle">Camera page, clients</text>
         <text class="t-b" x="105" y="556" text-anchor="middle">a browser or a program</text>
         <text class="t-m" x="105" y="577" text-anchor="middle">send: commands, video, files</text>
-        <text class="t-m" x="105" y="594" text-anchor="middle">get: results, events, video</text>
+        <text class="t-m" x="105" y="594" text-anchor="middle">get: events, optional results/video</text>
         <line class="ln" x1="190" y1="548" x2="260" y2="548" marker-end="url(#ah)"/>
         <line class="ln" x1="262" y1="578" x2="192" y2="578" marker-end="url(#ah)"/>
         <text class="t-m" x="225" y="540" text-anchor="middle">WebSocket</text>
@@ -313,6 +313,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
           <li>The service reads the file, sends it as one binary message to each client that watches that camera, and deletes it.</li>
           <li>The page hands the frames to the browser's decoder (WebCodecs) and paints each picture. It draws no boxes.</li>
           <li>The result lines still arrive, with the same frame numbers. The page uses them for what a picture cannot do: a click on a face to name it, the list of people, the count per zone.</li>
+          <li>A playback-only viewer can turn those lines off without stopping the video.</li>
           <li>If the pipeline cannot encode (<code>video_failed</code>), the client is told, and the page goes back to drawing the boxes itself.</li>
         </ol>
       </div>
@@ -472,6 +473,9 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <p><span class="lbl">What it does.</span> It starts the pipeline as a child process, checks each command before passing it on, and sends the result lines to clients as they are. One port (8765) carries the WebSocket, the page and the HTTP endpoints. It forwards each video file the pipeline writes to the clients watching that camera, takes uploaded video files (<code>POST /upload</code>), and tells a client at <code>GET /config</code> whether the video comes with the boxes drawn (<code>FP_VIDEO=drawn</code>, the default) or as the camera sent it (<code>raw</code>). With a camera list (<code>FP_CAMERAS</code>) it runs the cameras with nobody connected and starts the pipeline again when it dies: after 2, 4, 8, 16 and then every 30 seconds. <code>/healthz</code> and <code>/readyz</code> tell whatever supervises it whether it is alive and whether it is working.</p>
         <p><span class="lbl">Why this choice.</span> A process of its own, so a crash of the pipeline cannot take the door down, and the service is still there to start it again. Python with only its standard library, so there is nothing to install on the GPU machine or in the image. It can be Python because it only moves text lines and files: an IP camera's frames never pass through it, and the video it sends out is files the pipeline wrote, forwarded as they are. On the test GPU, 48 cameras at 30 results a second each went through it without a lost frame.</p>
         <p class="limit"><span class="lbl">Limit.</span> One session at a time, 16 cameras by default and 64 at most, and no login: it listens on the machine's own loopback address unless told otherwise.</p>
+        <p>A dashboard can send <code>{"op":"results","on":false}</code> to skip per-frame JSON on its socket.
+          The bridge filters it before adding messages to that viewer's queue, after updating presence. No extra process
+          is needed. Results default to on so the interactive page and existing clients keep working.</p>
       </div>
     </div>
     <div class="piece">
@@ -593,8 +597,11 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       <li>The service's 66 tests against the stand-in pipeline, and the page in Chrome on a Mac against the stand-in: drawn video from a webcam, a clip on the service, an uploaded file, upload errors, drawn video refused, <code>raw</code> mode, a camera list, a browser without a video decoder.</li>
     </ul>
     <p><span class="lbl">Tested before, not repeated.</span> Stored faces on a T4, 6 December 2026, with one stand-in camera: a face was named and stored, came back after the service and the pipeline were both restarted, came back again after the pipeline was killed, and was then forgotten. The recorder ran beside it on the same database.</p>
+    <p><span class="lbl">Tested, optional frame results.</span> A viewer of the stand-in pipeline turned results off
+      and received drawn video chunks on the same WebSocket without per-frame JSON.</p>
     <p><span class="lbl">Not tested.</span></p>
     <ul class="plain">
+      <li>Per-viewer frame-result filtering with a real GPU, browser or PostgreSQL recorder.</li>
       <li>A real camera. Every camera so far was a recorded clip.</li>
       <li>More than 32 watched cameras: where the encoder runs out is not known. More than three cameras with drawn video through the service, more than one viewer, and an H.265 camera with drawn video.</li>
       <li>A browser other than Chrome on a Mac.</li>

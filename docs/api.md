@@ -20,7 +20,7 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 
 | Endpoint | Type | What it does | What comes back |
 |---|---|---|---|
-| `/ws` | WebSocket | The main one. Video and commands go in, results come out | One JSON message per frame, plus events, plus a camera's video when asked for |
+| `/ws` | WebSocket | The main one. Video and commands go in, results come out | Events, per-frame JSON (on by default), and a camera's video when asked for |
 | `/config` | GET | What the page may rely on before it starts a session: video mode, uploads | JSON |
 | `/upload` | POST | Stores a video file on the server, so a session can play it as a camera | JSON with the file's id |
 | `/presence` | GET | Who is in each camera and zone, second by second | JSON list, one record per camera and zone per second |
@@ -140,6 +140,19 @@ then gets its own `camera` event when it connects.
 - A `start` that is accepted first ends the session that is running, whoever started it. If the pipeline then
   cannot be launched, `error` follows and no session is left.
 - A second `start` from the same client replaces its session; that client gets no `stopped` for the old one.
+
+### `results`
+
+Send `{"op":"results","on":false}` to stop receiving frame-result JSON for **all cameras on this connection**.
+The bridge replies `{"event":"results","on":false}`. Results already queued may arrive **before** this reply;
+none arrive after it until you send `{"op":"results","on":true}`. Turning them back on resumes live results
+without replay. `on` must be a JSON boolean; an invalid value gets an `error` event and changes nothing.
+
+This works before `start`, during a client-owned session, or as a viewer of a standing session. It lasts for
+the life of the socket, across session changes. Each new connection starts with results **on**, so existing
+clients need no change. A dashboard can send the command as soon as the socket opens. Events, subscribed video,
+other viewers, `GET /presence` and the recorder are unaffected. Keep results on for click-to-enroll or raw-video
+overlays; they are not needed to play drawn video.
 
 ### `camera`
 
@@ -352,6 +365,7 @@ Besides results, the service sends events. An event always has an `event` field;
 
 | Event | Example | When |
 |---|---|---|
+| `results` | `{"event":"results","on":false}` | Confirms this connection's frame-result setting, only to the client that asked |
 | `ready` | `{"event":"ready","cams":2,"w":1280,"h":720,"fps":30,"detect_fps":10,"video":"drawn"}` | The models are loaded: start sending frames. The service adds `video`: `drawn` or `raw`, its video mode |
 | `camera` | `{"event":"camera","cam":0,"state":"online","w":1920,"h":1080,"fps":25,"codec":"h264","detail":""}` | An IP camera changed state. `online`: it is delivering video; `w`, `h` are the size its boxes are in. `offline`: `detail` says why and when the next try is, or `detached` after a `camera` command with `"url": null`. `rejected`: a `camera` command was refused |
 | `zones` | `{"event":"zones","cam":0,"count":2}` | A `zones` command was applied; `count` is how many zones the camera now has |
@@ -385,7 +399,7 @@ What is different from a session a client starts:
 
 - `GET /presence` and `GET /readyz` work from the first second, with no WebSocket open.
 - Every WebSocket client is a viewer. Clients come and go without touching the cameras.
-- A viewer first gets one `session` event, then every result and event of every camera:
+- A viewer first gets one `session` event, then session events and (unless disabled with `results`) frame results from every camera:
 
   ```json
   {"event":"session","standing":true,"editable":false,"video":"drawn","ready":true,"cams":2,
@@ -400,7 +414,7 @@ What is different from a session a client starts:
   faces by `label`. No address is in it. A camera that has not reported yet is `connecting`; while the pipeline is
   down every camera is `offline` with the detail `the pipeline is not running`. `editable` says whether clients may
   change the list (below).
-- A viewer may send `zones`, `enroll`, `forget` and `video`. `start`, `stop` and `camera` are answered with `error`, and
+- A viewer may send `results`, `zones`, `enroll`, `forget` and `video`. `start`, `stop` and `camera` are answered with `error`, and
   video frames a viewer pushes are ignored. `POST /upload` is answered with 409: there is no session a client could
   play a file in.
 - What one viewer sets, all see: a `zones` command is passed on as

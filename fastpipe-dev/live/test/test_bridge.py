@@ -334,6 +334,21 @@ class Owner(unittest.TestCase):
         self.assertEqual(v.wait(event("ready"))["cams"], len(sources))
         return v
 
+    def test_owner_can_disable_results_before_start_without_stopping_presence(self):
+        v = self.b.viewer()
+        v.raw('{"op":"results","on":false}')
+        v.wait(event("results", on=False))
+        v.raw('{"op":"results","on":"false"}')     # invalid command must not change the preference
+        v.wait(event("error"))
+        v.raw(json.dumps({"op": "start", "sources": [{"url": GATE, "id": "gate"}]}))
+        v.wait(event("ready"))
+        since = int(time.time()) + 1
+        until(lambda: self.b.get(f"/presence?cam=gate&since={since}")[1])
+        v.raw('{"op":"results","on":true}')
+        v.wait(event("results", on=True))
+        self.assertFalse(any(result()(m) for m in v.msgs[:v.pos]))
+        v.wait(result(0))
+
     def test_sources_give_results(self):
         v = self.b.viewer()
         v.raw(json.dumps({"op": "start", "sources": [{"url": GATE, "id": "gate"}, None]}))
@@ -768,6 +783,23 @@ class Standing(unittest.TestCase):
         until(lambda: self.b.pieces() == [])
         a.wait(result(0))
         self.assertEqual(a.got(lambda m: isinstance(m, dict) and "file" in m), [])
+
+    def test_results_are_independent_per_viewer_and_from_video(self):
+        dashboard = self.b.viewer()
+        dashboard.wait(result(0))
+        dashboard.raw('{"op":"results","on":false}')
+        dashboard.wait(event("results", on=False))
+        off = dashboard.pos
+        interactive = self.b.viewer()              # a fresh connection still gets results by default
+        interactive.wait(result(0))
+        interactive.wait(result(1))
+        dashboard.raw('{"op":"video","cam":0,"on":true}')
+        dashboard.wait(event("video", cam=0, state="on"))
+        self.assertEqual(parse_piece(dashboard.wait(binary))[0]["cam"], 0)
+        dashboard.raw('{"op":"results","on":true}')
+        dashboard.wait(event("results", on=True))
+        self.assertFalse(any(result()(m) for m in dashboard.msgs[off:dashboard.pos]))
+        dashboard.wait(result(1))
 
     def test_viewers_come_and_go(self):
         n0, errors = len(self.b.controls()), []

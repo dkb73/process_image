@@ -92,6 +92,9 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 - Every frame carries a number. The pipeline returns one result line per frame with the same number, so the page
   draws each frame with exactly the boxes computed for it. The video is shown a fraction of a second late (the page
   prints how much) instead of live with trailing boxes.
+- A dashboard that only needs video and events can send `{"op":"results","on":false}` on its WebSocket.
+  Only that socket stops receiving frame-result JSON. The interactive camera page keeps the default (on) for face
+  clicks and overlays. The bridge still processes every result for `/presence` and the optional recorder.
 - The zone of a box is the zone under the **centre of the face box**. It is looked up on the GPU (kernel K7) for
   every delivered box, detected or Kalman-filled. Where zones overlap, the one drawn last wins.
 - Faces are detected on 10 of the 30 frames per second; the Kalman filter fills the other 20.
@@ -154,7 +157,7 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 | `test/live_run.py` | laptop (WSL) | Runs `fastpipe --live` on a mix of pushed cameras, IP cameras and video files (`file:/path/clip.mp4`, read by the pipeline at its frame rate, in a loop), checks zones and video pieces, compares two runs box by box. `--video` takes the cameras' own video, `--video-drawn` the video with boxes drawn (pushed cameras too) and prints how late it is, `--video-cams K` asks for the first K cameras only |
 | `test/rtsp_session.py` | laptop (WSL) | Runs one session of IP cameras through the service, or attaches to a camera list's session (`--watch`), and prints its events, video pieces, `/readyz` and `/presence` |
 | `test/fake_fastpipe.py` | anywhere | A stand-in for `fastpipe --live` with no GPU: same command line, control lines (`C` with a path, `V` 0 to 2, `N`, `ZN`), events and video pieces. Its drawn pieces (`cam<N>.d<k>.fpv`, codec byte 0x81) hold canned frames with no boxes in them. `FAKE_VIDEO_FAIL=<text>` makes it answer `V <cam> 2` with `video_failed` |
-| `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`, 66 tests, about 90 seconds) |
+| `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`), including per-viewer frame results |
 | `test/test_presence.py` | anywhere | Unit tests of `presence.py` (`python3 test/test_presence.py`) |
 | `test/test_faces.py` | anywhere | Tests of the stored faces against the stand-in pipeline (15 tests, about 30 seconds). All but three need `psycopg` and a PostgreSQL at `FP_TEST_DB`, and are skipped without them |
 | `test/faces_run.py` | GPU machine | The same on the real pipeline: names a face, reads its row, stops and starts everything, kills `fastpipe`, forgets the face, and reports each step |

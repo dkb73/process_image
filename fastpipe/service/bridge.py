@@ -18,6 +18,8 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
              {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
              {"op":"forget","label":l}                    the face stored under that label is dropped
              {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of a camera (see FP_VIDEO)
+             {"op":"results","on":true|false}             take, or stop taking, frame-result JSON on this socket
+                                                          (default on); reply: {"event":"results","on":true|false}
              {"op":"camera_add","url":"rtsp://...","id":"gate"} | {"op":"camera_remove","cam":i}
                                                           change the camera list (only with FP_CAMERAS_EDIT, below)
       binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B), for cameras with no address
@@ -57,8 +59,8 @@ Who gets a session's output:
   With FP_CAMERAS=<file> the bridge runs one standing session by itself, from that file:
       [{"url":"rtsp://...","id":"gate","zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}, ...]   (id, zones optional)
   fastpipe is started again whenever it exits (run_standing has the timing). Every WebSocket is a viewer: it gets one
-  "session" event that describes the session, then every result and event. A viewer may send zones, enroll and video;
-  start, stop and camera are refused. Viewers come and go without touching the session.
+  "session" event that describes the session, then events and, by default, every frame result. A viewer may send
+  results, zones, enroll, forget and video; start, stop and camera are refused. Viewers come and go without touching the session.
   With FP_CAMERAS_EDIT=1 as well, the file is the bridge's to write: a viewer may add a camera (camera_add) and remove
   one (camera_remove), and the zones a viewer sets are saved too. After each change of the list the bridge writes the
   file and starts fastpipe again from it (the rules are above edit_cameras). The file may then be missing or hold an
@@ -392,11 +394,12 @@ class Session:
         threading.Thread(target=self._stderr, daemon=True).start()
         threading.Thread(target=self._control, daemon=True).start()
 
-    def send(self, text):
+    def send(self, text, *, frame_result=False):
         """One text message to whoever watches this session: the client that owns it, or every client."""
         with hub:
             for c in (self.owner,) if self.owner else clients:
-                c.send(text)
+                if not frame_result or c.wants_results:
+                    c.send(text)
 
     def _stdout(self):
         try:
@@ -428,7 +431,7 @@ class Session:
             self.results_out += 1
             self.t_wait = None
             presence.feed(line, time.time())
-            return self.send(line)
+            return self.send(line, frame_result=True)
         if line.startswith('{"event":"video"'):
             return self._video_piece(line)      # never passed on: the line holds a path on this machine
         if line.startswith('{"event":"video_failed"'):
@@ -1426,6 +1429,7 @@ class Client:
 
     def __init__(self, ws):
         self.ws = ws
+        self.wants_results = True   # per connection, independent of session and video subscriptions; guarded by hub
         self.cv = threading.Condition()
         self.q = deque()            # (binary, payload)
         self.bytes = 0
@@ -1594,9 +1598,17 @@ def command(client, mine, data):
     s = None                        # the session this command queued control lines for
     keep = False                    # zones were set and the camera list is the bridge's to write: save them
     try:
+        if what == "results":
+            on = msg.get("on")
+            if type(on) is not bool:
+                raise ValueError('results takes true or false: {"op":"results","on":false}')
+            with hub:               # order the acknowledgment with respect to frame results in this client's queue
+                client.wants_results = on
+                client.send(json.dumps({"event": "results", "on": on}))
+            return mine
         if STANDING and what in ("start", "stop", "camera"):
             raise ValueError(f'"{what}" is not available: this service runs a fixed list of cameras (FP_CAMERAS). '
-                             'A client can send zones, enroll and video'
+                             'A client can send results, zones, enroll, forget and video'
                              + (", and camera_add and camera_remove to change the list." if CAMERAS_EDIT else "."))
         if what in ("camera_add", "camera_remove"):
             if not CAMERAS_EDIT:
@@ -1682,7 +1694,7 @@ def command(client, mine, data):
                     s.set_video(client, cam, on)
                 client.send(video_event(cam, "rejected" if why else "on" if on else "off", why))
         else:
-            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, forget, video, '
+            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, forget, video, results, '
                              'camera_add and camera_remove')
     except ValueError as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
