@@ -85,7 +85,23 @@ struct VideoPiece {
     int n = 0;                  // frames in it
     bool key = false;           // its first frame is a key frame: a decoder can start here
     size_t bytes = 0;
+    bool drawn = false;         // the boxes are in the picture (annotate.cpp); false: the camera's own video
 };
+
+// One frame of a video piece, and the writer of the piece's file (the layout is above write_fpv in decoder.cpp).
+// Both kinds of piece use it: a camera's own video (VideoDecoder) and video with the boxes drawn (Annotator).
+struct FpvFrame {
+    int64_t seq;                // frame number, -1: no result for it
+    bool key;
+    const uint8_t* data;        // Annex B
+    size_t size;
+};
+constexpr size_t FPV_MAX_FRAMES = 240;          // a piece never holds more frames ...
+constexpr size_t FPV_MAX_BYTES = 6u << 20;      // ... or more bytes than this
+constexpr int FPV_DRAWN = 0x80;                 // codec byte: the boxes are in the picture
+// Returns the size of the file, 0 when it could not be written (nothing is left behind then).
+size_t write_fpv(const std::string& path, int cam, int codec, int w, int h, double fps, double t_first,
+                 const std::vector<FpvFrame>& frames);
 
 class VideoDecoder {
 public:
@@ -103,6 +119,8 @@ public:
     // Live camera read from a network address (rtsp://...) instead of its pipe; "" goes back to the pipe. Callable
     // from any thread; the next next() applies it. The decoder takes the stream's own codec, size and frame rate,
     // numbers the frames itself, and connects again by itself (1, 2, 4 ... 10 s apart) when the stream stops.
+    // An address without "://" is a video file on this machine: it is read at its own frame rate and starts again
+    // at its end. Only the "file" protocol and plain video containers are opened for it.
     void set_url(const std::string& url);
     void abort() { abort_ = true; }                 // a network read in progress returns at once (shutdown)
     bool take_status(CamStatus& out);               // true once after each change of a network camera's state
@@ -153,6 +171,10 @@ private:
     double io_deadline_ = 0, t_retry_ = 0, retry_s_ = 1, t_first_ = 0;
     int64_t net_seq_ = -1;
     int since_open_ = 0, rejected_ = 0;
+    // a video file as the source: paced by its own frame rate
+    bool file_ = false;
+    double file_t0_ = 0;
+    int64_t file_n_ = 0;
     // frame rate measured on this address (0 = the stream's stated rate is used)
     double t_meas_ = 0, fps_fix_ = 0, m_prev_ = 0;
     int n_meas_ = 0;
@@ -186,6 +208,9 @@ struct DecodedSink {
     virtual void on_frame() = 0;   // wake-up hint for the scheduler
     virtual void on_camera(int /*cam*/, const CamStatus&) {}       // a network camera connected or dropped
     virtual void on_video(int /*cam*/, const VideoPiece&) {}       // a piece of a network camera's video is on disk
+    // Every decoded frame of a live camera, on its decode thread, before the frame is queued or skipped as not due.
+    // `s`: the stream this thread's decoder copies on.
+    virtual void on_decoded(CamSource*, AVFrame*, cudaStream_t /*s*/) {}
     // A live camera's frames changed size or rate. True = the ring now has that size and the frame may be queued.
     virtual bool on_format(CamSource*, int /*w*/, int /*h*/, double /*fps*/) { return true; }
     virtual ~DecodedSink() = default;

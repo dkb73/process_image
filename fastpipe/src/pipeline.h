@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "annotate.h"
 #include "decoder.h"
 #include "gputrack.cuh"
 #include "kernels.cuh"
@@ -75,7 +76,7 @@ struct Config {
     float det_zoom = 1.0f;
     int live_w = 1280, live_h = 720;
     double live_fps = 30;
-    std::string live_video;     // folder for the video pieces of network cameras ("" = no video relay)
+    std::string live_video;     // folder for the video pieces: a camera's own video, or with the boxes drawn ("" = none)
 };
 
 // Host buffer that the GPU reads or writes: zero-copy mapped memory, or pinned host + device copy.
@@ -163,6 +164,10 @@ struct Cam {
     uint8_t* zone_mask = nullptr;   // device, w x h labels
     std::vector<std::pair<int, std::vector<float>>> zone_def;   // live: the zones as given (0..1), kept to redraw the
                                                                 // mask when the camera's frame size changes
+    std::map<int, std::string> zone_names;      // live: zone label -> its name, for the video with boxes drawn
+    // live: the video of this camera with the boxes drawn in the picture, while somebody watches it (V <cam> 2)
+    std::atomic<bool> ann_on{false};
+    std::shared_ptr<Annotator> ann;             // under Pipeline::ann_m_
     int64_t zone_count[8] = {};      // faces seen per zone (presence counting)
     double ratio = 1.0;
     int64_t last = -1;       // last frame id taken (or skipped as not due)
@@ -193,6 +198,7 @@ public:
     void on_camera(int cam, const CamStatus& st) override;
     void on_video(int cam, const VideoPiece& p) override;
     bool on_format(CamSource* src, int w, int h, double fps) override;
+    void on_decoded(CamSource* src, AVFrame* f, cudaStream_t s) override;
 
 private:
     void sched_loop();
@@ -217,6 +223,13 @@ private:
     void set_zones(int cam, const std::vector<std::pair<int, std::vector<float>>>& zones);
     void draw_zones(Cam* c);              // rasterise c->zone_def into c->zone_mask at the camera's current size
     std::mutex zones_m_;                  // zone_def and zone_mask (control thread and the camera's decode thread)
+    // video of a camera: 0 none, 1 the camera's own (network cameras), 2 with the boxes drawn in the picture
+    void set_video(int cam, int mode);
+    std::shared_ptr<Annotator> annotator(Cam* c);
+    void give_zones(Cam* c);              // the camera's zones and their names to its annotator (caller holds zones_m_)
+    std::mutex ann_m_;                    // Cam::ann
+    std::mutex names_m_;
+    std::unordered_map<int, std::string> names_;      // gallery label -> the name to write beside a known face
     void sample_gpu();
 
     const Config& cfg_;

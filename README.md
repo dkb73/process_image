@@ -1,8 +1,9 @@
 # process_image
 
 Face detection and recognition for many CCTV cameras on one GPU. `fastpipe` keeps every frame on the GPU (C++17,
-CUDA, TensorRT, one process). A small service in front of it takes IP cameras over RTSP or video from a browser and
-returns a box, a track ID, a name and a zone for every face in every frame.
+CUDA, TensorRT, one process). A small service in front of it takes IP cameras over RTSP, video files or video from a
+browser and returns a box, a track ID, a name and a zone for every face in every frame. For a camera somebody
+watches it also sends the video with those drawn into the picture, so a browser only plays it.
 
 **Measured** on an RTX 3060 Laptop GPU (6 GB): 40 dense 720p cameras at 30 fps keep the GPU 35% busy, and 64 still
 pass the one-second rule. **Tested with recorded clips only, never with a real camera.**

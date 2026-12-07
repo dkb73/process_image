@@ -311,6 +311,13 @@ on.
 Every change is printed as `{"event":"camera","cam":N,"state":"online"|"offline",...}`. `rtsps://` encrypts the
 stream but does not check the camera's certificate (FFmpeg's default).
 
+**Video files.** An address with no `://` in it is a video file on the machine (`C <cam> /path/clip.mp4`). It goes
+through the same reader as a network camera, with two differences: frames are handed on at the file's own frame
+rate (the reader sleeps until `start + n / fps`), and at the end the file starts again (a seek to the start, by
+time or by byte; when neither works the file is opened again without an offline event). Only local files of these
+containers are opened: MP4/MOV, Matroska/WebM, MPEG-TS, raw H.264 and H.265. A file has no "camera's own video" to
+hand back (`V <cam> 1` gives nothing); its video goes out with the boxes drawn (`V <cam> 2`).
+
 **Video out, a second at a time.** With `--live-video <dir>` and `V <cam> 1` on stdin, the decoder thread also keeps
 the compressed frames of a network camera as they came from the camera (no re-encoding, no extra GPU work) and writes
 them about once a second to `<dir>/cam<N>.<k>.fpv`, then prints
@@ -323,9 +330,41 @@ closed after 1.0 s, or before a key frame once it is 0.5 s old, or at 240 frames
 reader is expected to delete what it has read. A packet whose frame has not left the decoder after 2 s or 32 newer
 packets is passed on without a number. Only H.264 and H.265 are passed on: a camera with another codec that FFmpeg
 can decode gives results but no video. Layout of a file, little-endian: `"FPV1"`,
-u8 camera, u8 codec (1 H.264, 2 H.265), u16 frame count, u16 width, u16 height, u32 frames a second x 1000, f64
-arrival time of the first frame; then per frame u64 number (all ones: no result), u32 bytes, u8 key, 3 zero bytes;
-then the frames in Annex B form, back to back.
+u8 camera, u8 codec (1 H.264, 2 H.265; bit `0x80` set: the boxes are in the picture), u16 frame count, u16 width,
+u16 height, u32 frames a second x 1000, f64 arrival time of the first frame; then per frame u64 number (all ones:
+no result), u32 bytes, u8 key, 3 zero bytes; then the frames in Annex B form, back to back.
+
+**Video out with the boxes in the picture** (`annotate.cpp`, K9). `V <cam> 2` gives any camera, pushed, network or
+file, an `Annotator`, so that a viewer only has to play the video. Three threads meet in it:
+
+- The camera's decode thread copies every decoded frame (NV12, device to device, two `cudaMemcpy2DAsync`) into a
+  frame pool of the annotator's own and queues it. It never waits: a full queue drops its oldest frame. The
+  decoder's own frame is not drawn on, because recognition cuts faces out of it.
+- The track thread hands over each frame's boxes as it prints that frame's result line (`push_boxes`).
+- The annotator's thread pairs a frame with the boxes of the same frame number. It waits for them up to 0.5 s,
+  then draws the newest earlier boxes. K9 (`launch_draw`: `draw_segs_kernel`, `draw_tags_kernel`) draws on the
+  copy: zone outlines and box outlines as line segments (at most 2,048), and text tags from a 5x7 dot font held
+  in device memory (at most 192, 48 characters each). Colours are converted to the frame's YUV matrix on the CPU,
+  once per item. Line width and font size grow with the frame height (`max(2, 2*round(h/720))` px,
+  `max(1, round(h/360))` px per dot).
+- The same thread encodes the copy with NVENC (libavcodec `h264_nvenc`, CUDA frames in, so nothing is downloaded):
+  H.264 whatever the camera sends, no B-frames, a key frame every second, preset `p1`, tune `ull`, constant bit
+  rate of `width * height * fps * 0.08` bits a second held between 0.4 and 16 Mbit/s (`FP_DRAW_PRESET`,
+  `FP_DRAW_KBPS`). The encoded frames go out in FPV1 files of about 0.2 s (`<dir>/cam<N>.d<k>.fpv`, codec byte
+  `0x81`), a new file at every key frame, announced with the same `video` event plus `"drawn":1`. The newest 20
+  files of a camera are kept.
+
+What is drawn: each zone's outline in the page's colour for that zone with its name or `Zone N`; each box in its
+zone's colour (white outside a zone) with a tag `#<track> <name>` and, in a zone, ` - <zone name>`. The name is
+`...` until recognition has looked at the track, then `Unknown`, the given name, or `Person <label>`. Names reach
+the pipeline as `N <label> <Base64 name>` and zone names as `ZN <cam> <zone> <Base64 name>`. The font has ASCII
+only: any other character is drawn as `?`. Zones are outlined, not filled.
+
+When the encoder cannot be opened, or three files in a row cannot be written, the camera's annotator stops and
+`{"event":"video_failed","cam":N,"detail":"..."}` is printed; results carry on. Frame numbers that start again
+(a camera reconnecting from 0) clear the waiting frames and boxes. `V <cam> 0` or another mode ends the annotator
+on the control thread. The cost is one NVENC session and one frame pool per watched camera; measured figures are
+in [pipeline.md](pipeline.md#on-a-tesla-t4-in-the-cloud).
 
 **Mixed frame sizes.** `DetBatch.lbf[]` holds one letterbox per frame, so K1 and K2 scale each frame of a batch by its
 own size, and the zone lookup uses each frame's own width as the row pitch. Cameras of different sizes share a batch.
@@ -337,8 +376,11 @@ thread prints one JSON line per frame on stdout. This is the only per-box data t
 **Control** (stdin lines): `Z <cam> <zones> {<label> <points> x y ...}` replaces a camera's zones, `E <cam> <track>
 <label>` stores that track's face as gallery row `<label>` (`enroll_kernel`: the embedding of the track's next
 recognition is L2-normalised into the gallery on the GPU and the track is named at once), `C <cam> <address>`
-attaches a network camera, `V <cam> <0|1>` turns that camera's video pieces off or on, `Q` stops; so does the end of
-stdin. Besides result lines and `camera` and `video` events, stdout carries `{"event":"ready",...}` once the engines
+attaches a network camera or a video file (the address is the rest of the line), `V <cam> <0|1|2>` turns that
+camera's video pieces off, on as the camera sent them, or on with the boxes drawn, `N <label> <Base64 name>` gives
+gallery row `<label>` a name for the picture (`N <label> -` takes it away), `ZN <cam> <zone> <Base64 name>` names a
+zone (a `Z` line clears that camera's zone names), `Q` stops; so does the end of
+stdin. Besides result lines and `camera`, `video` and `video_failed` events, stdout carries `{"event":"ready",...}` once the engines
 are loaded, `zones` after each `Z`, and `enrolled` or, when the track gave no face within 8 s, `enroll_failed` after
 each `E`.
 

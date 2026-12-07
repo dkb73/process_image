@@ -90,12 +90,12 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 <main class="wrap">
   <header>
     <h1>fastpipe architecture</h1>
-    <p class="lede">As of 6 December 2026. Two things changed. The faces you name are now kept in PostgreSQL and put back into the GPU every time the pipeline starts. And the service and the recorder moved into <code>fastpipe/</code>, beside the pipeline.</p>
+    <p class="lede">As of 7 December 2026. One thing changed: the video that goes out to a viewer now has the boxes, names and zones drawn into the picture on the GPU machine, so a browser only plays it. A video file can now be a camera too.</p>
   </header>
 
   <figure>
     <div class="scroll">
-      <svg class="diagram" viewBox="0 0 1340 740" role="img" aria-label="IP cameras send RTSP video straight to the pipeline on the GPU. The pipeline sends result lines and video pieces to the service and takes control lines from it. Clients talk only to the service. New: when a face is named, the pipeline hands the stored face to the service, which writes it encrypted to PostgreSQL, and at every start the service gives every stored face back to the pipeline. The recorder reads per-second records from the service and writes stays into the same database.">
+      <svg class="diagram" viewBox="0 0 1340 740" role="img" aria-label="IP cameras send RTSP video straight to the pipeline on the GPU. The pipeline sends result lines and video pieces to the service and takes control lines from it. Clients talk only to the service. New: inside the pipeline a draw and encode step takes a copy of every decoded frame and the boxes of that frame, draws the boxes into the picture and encodes it, and those video pieces go to the service and on to the viewer. When a face is named, the pipeline hands the stored face to the service, which writes it encrypted to PostgreSQL, and at every start the service gives every stored face back to the pipeline. The recorder reads per-second records from the service and writes stays into the same database.">
         <defs>
           <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
           <marker id="ahn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="ah-new" d="M0 0L10 5L0 10z"/></marker>
@@ -104,7 +104,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 
         <!-- legend -->
         <line class="ln-new" x1="1000" y1="58" x2="1040" y2="58" marker-end="url(#ahn)"/>
-        <text class="t-n" x="1050" y="62">new: faces kept between runs</text>
+        <text class="t-n" x="1050" y="62">new: video with the boxes drawn in</text>
         <text class="t-m" x="1000" y="84">An arrow points the way the data goes.</text>
 
         <!-- GPU machine -->
@@ -150,12 +150,20 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 
         <line class="ln-soft" x1="776" y1="212" x2="776" y2="248"/>
         <text class="t-m" x="769" y="234" text-anchor="end">reads</text>
-        <rect class="d-new" x="714" y="248" width="124" height="46" rx="6"/>
+        <rect class="d-in" x="714" y="248" width="124" height="46" rx="6"/>
         <text class="t-h" x="776" y="267" text-anchor="middle">Gallery</text>
         <text class="t-m" x="776" y="284" text-anchor="middle">300 known faces</text>
 
-        <text class="t-b" x="282" y="266">Out per frame: box, track ID, label, zone.</text>
-        <text class="t-m" x="282" y="284">One JSON line for every frame.</text>
+        <!-- new: draw + encode -->
+        <rect class="d-new" x="282" y="248" width="214" height="46" rx="6"/>
+        <text class="t-h" x="389" y="267" text-anchor="middle">Draw + encode</text>
+        <text class="t-m" x="389" y="284" text-anchor="middle">boxes into the picture, NVENC</text>
+        <line class="ln-new" x1="344" y1="212" x2="344" y2="246" marker-end="url(#ahn)"/>
+        <text class="t-n" x="352" y="235">every frame</text>
+        <path class="ln-new" d="M586 212 V230 H440 V246" marker-end="url(#ahn)"/>
+        <text class="t-n" x="513" y="225" text-anchor="middle">boxes, names</text>
+
+        <text class="t-b" x="282" y="318">Out per frame: box, track ID, label, zone. One JSON line for every frame.</text>
 
         <!-- cameras -->
         <rect class="d-ext" x="20" y="134" width="170" height="78" rx="6"/>
@@ -165,6 +173,13 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <line class="ln" x1="190" y1="173" x2="260" y2="173" marker-end="url(#ah)"/>
         <text class="t-m" x="222" y="165" text-anchor="middle">RTSP</text>
 
+        <rect class="d-new" x="20" y="230" width="170" height="62" rx="6"/>
+        <text class="t-h" x="105" y="252" text-anchor="middle">Video files</text>
+        <text class="t-m" x="105" y="271" text-anchor="middle">a clip or an upload,</text>
+        <text class="t-m" x="105" y="286" text-anchor="middle">played in a loop</text>
+        <line class="ln-new" x1="190" y1="261" x2="260" y2="261" marker-end="url(#ahn)"/>
+        <text class="t-n" x="220" y="253" text-anchor="middle">a path</text>
+
         <!-- between pipeline and service -->
         <line class="ln" x1="312" y1="448" x2="312" y2="335" marker-end="url(#ah)"/>
         <text class="t-b" x="322" y="382">pushed video</text>
@@ -172,17 +187,19 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 
         <line class="ln" x1="442" y1="448" x2="442" y2="335" marker-end="url(#ah)"/>
         <text class="t-b" x="452" y="382">stdin: control lines</text>
-        <text class="t-m" x="452" y="399">C camera, Z zones, E enrol</text>
-        <text class="t-n" x="452" y="417">G: load a stored face</text>
+        <text class="t-m" x="452" y="399">C camera or file, Z zones,</text>
+        <text class="t-m" x="452" y="417">E enrol, G stored face</text>
+        <text class="t-n" x="452" y="435">V video, N names</text>
 
         <line class="ln" x1="612" y1="334" x2="612" y2="447" marker-end="url(#ah)"/>
         <text class="t-b" x="622" y="382">stdout: JSON lines</text>
         <text class="t-m" x="622" y="399">results, events</text>
-        <text class="t-n" x="622" y="417">enrolled + the face</text>
+        <text class="t-m" x="622" y="417">enrolled + the face</text>
 
-        <line class="ln" x1="752" y1="334" x2="752" y2="447" marker-end="url(#ah)"/>
+        <line class="ln-new" x1="752" y1="334" x2="752" y2="447" marker-end="url(#ahn)"/>
         <text class="t-b" x="762" y="382">video pieces</text>
-        <text class="t-m" x="762" y="399">1 s files</text>
+        <text class="t-n" x="762" y="399">boxes drawn in,</text>
+        <text class="t-n" x="762" y="417">0.2 s files</text>
 
         <!-- service -->
         <rect class="d-svc" x="262" y="450" width="596" height="256" rx="8"/>
@@ -205,20 +222,20 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-b" x="632" y="556" text-anchor="middle">who was where,</text>
         <text class="t-b" x="632" y="573" text-anchor="middle">a record a second</text>
 
-        <rect class="d-new" x="714" y="514" width="124" height="78" rx="6"/>
+        <rect class="d-in" x="714" y="514" width="124" height="78" rx="6"/>
         <text class="t-code" x="776" y="536" text-anchor="middle" font-weight="500">faces.py</text>
         <text class="t-b" x="776" y="556" text-anchor="middle">a copy of every</text>
         <text class="t-b" x="776" y="573" text-anchor="middle">stored face</text>
 
         <text class="t-b" x="282" y="624">Checks each command before the pipeline sees it. Never shows a camera address.</text>
-        <text class="t-codem" x="282" y="646">GET /presence, /healthz, /readyz</text>
+        <text class="t-codem" x="282" y="646">GET /presence, /config, /healthz, /readyz   POST /upload</text>
         <text class="t-m" x="282" y="668">With a camera list it runs with nobody connected.</text>
 
         <!-- clients -->
         <rect class="d-ext" x="20" y="514" width="170" height="96" rx="6"/>
         <text class="t-h" x="105" y="536" text-anchor="middle">Camera page, clients</text>
         <text class="t-b" x="105" y="556" text-anchor="middle">a browser or a program</text>
-        <text class="t-m" x="105" y="577" text-anchor="middle">send: commands, video</text>
+        <text class="t-m" x="105" y="577" text-anchor="middle">send: commands, video, files</text>
         <text class="t-m" x="105" y="594" text-anchor="middle">get: results, events, video</text>
         <line class="ln" x1="190" y1="548" x2="260" y2="548" marker-end="url(#ah)"/>
         <line class="ln" x1="262" y1="578" x2="192" y2="578" marker-end="url(#ah)"/>
@@ -229,7 +246,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-h" x="1020" y="356">PostgreSQL</text>
         <text class="t-m" x="1100" y="356">one database for both jobs</text>
         <text class="t-code" x="1020" y="384">people  cameras  users</text>
-        <text class="t-code" x="1020" y="404" style="fill:var(--new);font-weight:500">face_templates</text>
+        <text class="t-code" x="1020" y="404">face_templates</text>
         <text class="t-m" x="1130" y="404">embedding + picture, encrypted</text>
         <text class="t-code" x="1020" y="424">sightings  unknown_visits</text>
         <text class="t-code" x="1020" y="444">camera_events  recordings</text>
@@ -252,13 +269,13 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-h" x="1245" y="224" text-anchor="middle">Dashboard</text>
         <text class="t-m" x="1245" y="244" text-anchor="middle">not built yet</text>
 
-        <!-- new path: store and load -->
-        <path class="ln-new" d="M838 540 H930 V392 H997" marker-end="url(#ahn)"/>
-        <text class="t-n" x="994" y="383" text-anchor="end">encrypted face</text>
+        <!-- stored faces: store and load -->
+        <path class="ln" d="M838 540 H930 V392 H997" marker-end="url(#ah)"/>
+        <text class="t-m" x="994" y="383" text-anchor="end">encrypted face</text>
         <text class="t-m" x="938" y="408">on enrol</text>
-        <path class="ln-new" d="M1000 450 H952 V572 H842" marker-end="url(#ahn)"/>
-        <text class="t-n" x="886" y="590">every face,</text>
-        <text class="t-n" x="886" y="606">at each start</text>
+        <path class="ln" d="M1000 450 H952 V572 H842" marker-end="url(#ah)"/>
+        <text class="t-m" x="886" y="590">every face,</text>
+        <text class="t-m" x="886" y="606">at each start</text>
 
         <!-- recorder -->
         <line class="ln" x1="858" y1="646" x2="998" y2="646" marker-end="url(#ah)"/>
@@ -273,12 +290,38 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-m" x="1253" y="302">reads</text>
       </svg>
     </div>
-    <figcaption>The whole system. Video goes from the cameras straight into the GPU pipeline; clients only ever reach the service. The green path is new: a named face goes to the database once, and comes back into the pipeline's gallery at every start.</figcaption>
+    <figcaption>The whole system. Video goes from the cameras straight into the GPU pipeline; clients only ever reach the service. The green path is new: for a camera somebody watches, a copy of every decoded frame gets the boxes of that same frame drawn into it and is encoded again on the GPU, so the viewer only plays video.</figcaption>
   </figure>
 
   <section>
+    <h2>What happens to a frame somebody watches</h2>
+    <p class="lede" style="margin-bottom:14px">Before, the page got the video and the boxes apart and drew the boxes itself. Now the boxes are in the picture before it leaves the GPU machine. This runs only for a camera a client has asked to watch.</p>
+    <div class="steps">
+      <div>
+        <h3>In the pipeline</h3>
+        <ol>
+          <li>A client sends <code>{"op":"video","cam":0,"on":true}</code>. The service writes <code>V 0 2</code> to the pipeline's input.</li>
+          <li>From then on the camera's decode thread copies every decoded frame, inside GPU memory, into a second set of frames. The original goes on to detection untouched.</li>
+          <li>When the result line of frame N is printed, the same boxes, track numbers, labels and zones are handed to the camera's <code>Annotator</code>.</li>
+          <li>Its thread takes the copy of frame N, waits up to 0.5 seconds for the boxes of frame N, and kernel K9 draws them: zone outlines, a box per face, and a tag such as <code>#7 E1001 - Gate</code>.</li>
+          <li>The GPU's encoder (NVENC) turns the drawn copy into H.264. About every 0.2 seconds the encoded frames are written to one file, and a <code>video</code> line with <code>"drawn":1</code> is printed.</li>
+        </ol>
+      </div>
+      <div>
+        <h3>On the way to the screen</h3>
+        <ol>
+          <li>The service reads the file, sends it as one binary message to each client that watches that camera, and deletes it.</li>
+          <li>The page hands the frames to the browser's decoder (WebCodecs) and paints each picture. It draws no boxes.</li>
+          <li>The result lines still arrive, with the same frame numbers. The page uses them for what a picture cannot do: a click on a face to name it, the list of people, the count per zone.</li>
+          <li>If the pipeline cannot encode (<code>video_failed</code>), the client is told, and the page goes back to drawing the boxes itself.</li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <section>
     <h2>What happens to a named face</h2>
-    <p class="lede" style="margin-bottom:14px">Before, a face lived only in GPU memory and was gone at the next restart. These two paths are what changed that.</p>
+    <p class="lede" style="margin-bottom:14px">The gallery is GPU memory and is empty at every start. These two paths keep a named face across restarts.</p>
     <div class="steps">
       <div>
         <h3>When you name a face</h3>
@@ -324,6 +367,15 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <p><span class="lbl">Why it is there.</span> To test with a laptop camera or a clip when there is no IP camera.</p>
         <p><span class="lbl">What it does.</span> The browser encodes each frame and sends it over the WebSocket. The service writes it into a named pipe, one per camera, with the frame's number in front, and the pipeline reads the pipe.</p>
         <p><span class="lbl">Why this choice.</span> H.264 at a fixed 1280x720, because a browser can encode it (WebCodecs) and the GPU's decoder takes it as it is. A named pipe keeps the pipeline's input the same kind of thing for every camera: a stream of compressed frames.</p>
+      </div>
+    </div>
+    <div class="piece">
+      <div class="name"><h3>Video files</h3><span class="path">C &lt;cam&gt; /path/clip.mp4</span><span class="tag new">new</span></div>
+      <div class="body">
+        <p><span class="lbl">Why it is there.</span> So that a browser showing a recorded clip does no video work either. Before, the page decoded the clip, encoded every frame again and pushed it.</p>
+        <p><span class="lbl">What it does.</span> A client names a clip that is already on the machine (<code>{"clip":"name.mp4"}</code>, from the folder <code>FP_CLIPS</code>) or sends a file first (<code>POST /upload</code>, 512 MB at most by default, 8 files kept). The service gives the pipeline the file's path. The pipeline reads it with the same reader as an IP camera, hands the frames on at the file's own frame rate, and starts again at the end.</p>
+        <p><span class="lbl">Why this choice.</span> The reader for IP cameras already opens anything FFmpeg can, so a file needed a pacing clock and a rewind, not a second reader. The file stays on the GPU machine, so the frames go from disk to the GPU's decoder. Only names the service made up or found in its own folder reach the pipeline; a client never sends a path and never sees one.</p>
+        <p class="limit"><span class="lbl">Limit.</span> MP4, MOV, Matroska, WebM, MPEG-TS and raw H.264 or H.265 only. Not allowed in a camera list (<code>FP_CAMERAS</code>). An upload is deleted when its session ends.</p>
       </div>
     </div>
   </section>
@@ -377,7 +429,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       <div class="name"><h3>Gallery</h3><span class="path">300 rows x 512 half floats</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> It is the list of known faces, kept where the comparison runs.</p>
-        <p><span class="lbl">What it does.</span> One row of 1,024 bytes per person slot, in GPU memory. The row number is the <code>label</code> in every result. <code>E</code> copies a live face into a row. <code>G</code>, which is new, writes a stored row back or empties one.</p>
+        <p><span class="lbl">What it does.</span> One row of 1,024 bytes per person slot, in GPU memory. The row number is the <code>label</code> in every result. <code>E</code> copies a live face into a row. <code>G</code> writes a stored row back or empties one.</p>
         <p><span class="lbl">Why this choice.</span> It is kept in GPU memory as 16-bit floats so that kernel K4 compares a face with all 300 rows in one pass, with no copy to the CPU and no matrix in between. 300 is a fixed number in the code.</p>
         <p class="limit"><span class="lbl">Limit.</span> It is plain GPU memory, so it is empty every time the process starts. That is the gap the database closes.</p>
       </div>
@@ -388,6 +440,16 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <p><span class="lbl">Why it is there.</span> "Which area is this person in" has to be answered for every box of every frame, at almost no cost.</p>
         <p><span class="lbl">What it does.</span> For each camera the zone outlines are painted into a mask with one byte per pixel. Kernel K7 reads the byte under the centre of each face box. Where zones overlap, the one drawn last wins.</p>
         <p><span class="lbl">Why this choice.</span> A mask makes the lookup one memory read per box, whatever the shape or the number of zones. Testing each box against each outline would cost more with every zone added. The mask is painted on the CPU, and only when the zones change.</p>
+      </div>
+    </div>
+    <div class="piece">
+      <div class="name"><h3>Draw and encode</h3><span class="path">annotate.cpp, K9, NVENC</span><span class="tag new">new</span></div>
+      <div class="body">
+        <p><span class="lbl">Why it is there.</span> The owner asked that the video going out already carries the boxes, so that a browser has no extra work. Before, a viewer had to decode the video, keep the result lines, match the two by frame number and paint the boxes, for every camera on the screen.</p>
+        <p><span class="lbl">What it does.</span> One <code>Annotator</code> per watched camera. It takes a copy of every decoded frame (NV12, copied inside GPU memory) and the boxes of that frame from the tracker's output. Kernel K9 draws lines and text tags into the copy, with a 5x7 dot font that lives in GPU memory. NVENC (<code>h264_nvenc</code> through libavcodec) encodes the copy without it leaving the GPU: H.264, no B-frames, a key frame every second, constant bit rate (1280x720 at 30 fps: 2.2 Mbit/s). The encoded frames are written to files of about 0.2 seconds in the format the camera's own video already used (<code>FPV1</code>), marked as drawn.</p>
+        <p><span class="lbl">What it costs.</span> Measured on a Tesla T4 with stand-in cameras at 720p 30 fps: about 3% of the GPU's encoder, 66 MiB of GPU memory and 1 to 2% of a CPU core per watched camera, and nothing for a camera nobody watches. With all 32 cameras watched the encoder was 77% busy and every camera still got 29.9 results a second. A drawn frame is about 0.26 seconds old when its piece is read; the camera's own video, in one-second pieces, is 1.0 second old.</p>
+        <p><span class="lbl">Why this choice.</span> Drawing on the GPU was not required. It was chosen because the frame is already in GPU memory and the encoder takes it from there; drawing on the CPU would mean downloading every frame (1.4 MB at 720p) and encoding it on CPU cores. A copy is drawn on, not the decoder's frame, because recognition cuts faces out of that frame later and would cut the lines out with them. The frame is paired with the boxes of its own number, so a box never trails the face. H.264 always, whatever the camera sends, because every browser with WebCodecs decodes it. Pieces of 0.2 seconds keep the picture close to live; a key frame every second means a viewer who joins waits a second at most. The dot font avoids a text library on the GPU.</p>
+        <p class="limit"><span class="lbl">Limit.</span> Each watched camera takes one encoder session and one set of frame copies. The picture is encoded a second time, so it is a little softer than the camera's own. The font has ASCII only: any other character in a name is drawn as <code>?</code>. Tags can cover each other in a crowd. Zones are outlined, not filled. When many cameras are asked for at once the video starts late: with 32, the first piece came 0.5 to 2.6 seconds after the first result and about 75 frames per camera were left out while the encoder sessions opened, once.</p>
       </div>
     </div>
     <div class="piece">
@@ -402,18 +464,18 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 
   <section class="group">
     <h2>The service</h2>
-    <p class="where"><code>fastpipe/service</code>. Moved here from <code>fastpipe-dev/live</code>.</p>
+    <p class="where"><code>fastpipe/service</code>.</p>
     <div class="piece">
-      <div class="name"><h3>Service</h3><span class="path">bridge.py</span><span class="tag">moved</span></div>
+      <div class="name"><h3>Service</h3><span class="path">bridge.py</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> The pipeline talks through pipes and its standard input and output. That is fast, but nothing on a network can use it, and a GPU process should not read input nobody has checked. The service is the one door.</p>
-        <p><span class="lbl">What it does.</span> It starts the pipeline as a child process, checks each command before passing it on, and sends the result lines to clients as they are. One port (8765) carries the WebSocket, the page and the HTTP endpoints. With a camera list (<code>FP_CAMERAS</code>) it runs the cameras with nobody connected and starts the pipeline again when it dies: after 2, 4, 8, 16 and then every 30 seconds. <code>/healthz</code> and <code>/readyz</code> tell whatever supervises it whether it is alive and whether it is working.</p>
-        <p><span class="lbl">Why this choice.</span> A process of its own, so a crash of the pipeline cannot take the door down, and the service is still there to start it again. Python with only its standard library, so there is nothing to install on the GPU machine or in the image. It can be Python because it only moves text lines and files: an IP camera's frames never pass through it. On the test GPU, 48 cameras at 30 results a second each went through it without a lost frame.</p>
+        <p><span class="lbl">What it does.</span> It starts the pipeline as a child process, checks each command before passing it on, and sends the result lines to clients as they are. One port (8765) carries the WebSocket, the page and the HTTP endpoints. It forwards each video file the pipeline writes to the clients watching that camera, takes uploaded video files (<code>POST /upload</code>), and tells a client at <code>GET /config</code> whether the video comes with the boxes drawn (<code>FP_VIDEO=drawn</code>, the default) or as the camera sent it (<code>raw</code>). With a camera list (<code>FP_CAMERAS</code>) it runs the cameras with nobody connected and starts the pipeline again when it dies: after 2, 4, 8, 16 and then every 30 seconds. <code>/healthz</code> and <code>/readyz</code> tell whatever supervises it whether it is alive and whether it is working.</p>
+        <p><span class="lbl">Why this choice.</span> A process of its own, so a crash of the pipeline cannot take the door down, and the service is still there to start it again. Python with only its standard library, so there is nothing to install on the GPU machine or in the image. It can be Python because it only moves text lines and files: an IP camera's frames never pass through it, and the video it sends out is files the pipeline wrote, forwarded as they are. On the test GPU, 48 cameras at 30 results a second each went through it without a lost frame.</p>
         <p class="limit"><span class="lbl">Limit.</span> One session at a time, 16 cameras by default and 64 at most, and no login: it listens on the machine's own loopback address unless told otherwise.</p>
       </div>
     </div>
     <div class="piece">
-      <div class="name"><h3>Presence</h3><span class="path">presence.py</span><span class="tag">moved</span></div>
+      <div class="name"><h3>Presence</h3><span class="path">presence.py</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> Results come 30 times a second per camera. Nobody wants to store or search that. What people ask is who was where.</p>
         <p><span class="lbl">What it does.</span> It folds the result lines into one record per camera, zone and second: the names seen, and how many faces had no name. It keeps the last 600 seconds in memory and serves them at <code>GET /presence</code>.</p>
@@ -421,7 +483,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       </div>
     </div>
     <div class="piece">
-      <div class="name"><h3>Stored faces</h3><span class="path">faces.py</span><span class="tag new">new</span></div>
+      <div class="name"><h3>Stored faces</h3><span class="path">faces.py</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> The gallery is emptied at every start of the pipeline, so every person had to be named again after a restart, a crash or a change of the camera list.</p>
         <p><span class="lbl">What it does.</span> It keeps its own copy of every stored face: label, name and row. When you name a face it encrypts the embedding and the picture with pgcrypto (AES-256, key <code>FP_FACE_KEY</code>) and writes them to <code>face_templates</code>. One thread does all the writing, in order. Each time the pipeline says <code>ready</code>, the service sends every face back.</p>
@@ -431,19 +493,20 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       </div>
     </div>
     <div class="piece">
-      <div class="name"><h3>Camera page</h3><span class="path">index.html</span><span class="tag">moved</span></div>
+      <div class="name"><h3>Camera page</h3><span class="path">index.html</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> To watch and operate the service without writing a client first.</p>
-        <p><span class="lbl">What it does.</span> It shows each camera with its boxes, and lets you draw zones, name faces and change the camera list. Every frame has a number and every result carries the same number, so the page draws frame N with exactly the boxes computed for frame N. An IP camera's video arrives as the camera encoded it, about a second per message, and is shown about 1.3 seconds late.</p>
-        <p><span class="lbl">Why this choice.</span> One HTML file with no build step and no framework, served by the service itself. The video is not encoded again on the GPU machine: the browser decodes what the camera sent (WebCodecs), which costs the pipeline nothing. Showing it a little late is the price of drawing every frame with its own boxes.</p>
-        <p class="limit"><span class="lbl">Limit.</span> It has no button for <code>forget</code> yet, and it was tried in Chromium on a Mac only.</p>
+        <p><span class="lbl">What it does.</span> It shows each camera, and lets you draw zones, name faces and change the camera list. With drawn video it plays what the service sends and paints nothing over it but the zone you are drawing. The result lines still arrive with each frame's number, and the page uses them for a click on a face, the list of people and the count per zone. A clip is no longer decoded in the page: the page names it, or uploads the file, and the pipeline plays it.</p>
+        <p>The old way is still in the page and is used when the service says <code>raw</code>, when it refuses drawn video for a camera, or when the browser has no video decoder: the page then draws frame N with the boxes computed for frame N itself.</p>
+        <p><span class="lbl">Why this choice.</span> One HTML file with no build step and no framework, served by the service itself. Playing finished video is the least a browser can do, which is what was asked for; it costs the GPU machine an encoder session per watched camera. The page keeps the result lines because a picture cannot be clicked.</p>
+        <p class="limit"><span class="lbl">Limit.</span> It has no button for <code>forget</code> yet. Tried in Chrome on a Mac only. With drawn video from a T4 it showed a frame 0.3 seconds after the frame reached the browser, with two cameras and one viewer; more was not tried.</p>
       </div>
     </div>
   </section>
 
   <section class="group">
     <h2>What is kept on disk</h2>
-    <p class="where"><code>fastpipe/recorder</code>. Moved here from <code>fastpipe-dev/recorder</code>.</p>
+    <p class="where"><code>fastpipe/recorder</code>.</p>
     <div class="piece">
       <div class="name"><h3>PostgreSQL</h3><span class="path">one database</span></div>
       <div class="body">
@@ -454,15 +517,15 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       </div>
     </div>
     <div class="piece">
-      <div class="name"><h3>Migrations</h3><span class="path">migrate.py, migrations/</span><span class="tag">moved</span></div>
+      <div class="name"><h3>Migrations</h3><span class="path">migrate.py, migrations/</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> The tables will change, and every database has to end up the same.</p>
-        <p><span class="lbl">What it does.</span> Numbered SQL files, each run once and written down. <code>001_init.sql</code> makes the tables, views, triggers and roles. <code>002_faces.sql</code>, which is new, adds what the stored faces need: the gallery row number, the encrypted picture, pgcrypto and the role <code>fp_service</code>.</p>
+        <p><span class="lbl">What it does.</span> Numbered SQL files, each run once and written down. <code>001_init.sql</code> makes the tables, views, triggers and roles. <code>002_faces.sql</code> adds what the stored faces need: the gallery row number, the encrypted picture, pgcrypto and the role <code>fp_service</code>.</p>
         <p><span class="lbl">Why this choice.</span> Plain SQL files and a short script, not a migration framework: one thing less to install, and the file is exactly what runs. A file that has been run is never edited; a change is a new file with the next number.</p>
       </div>
     </div>
     <div class="piece">
-      <div class="name"><h3>Recorder</h3><span class="path">recorder.py</span><span class="tag">moved</span></div>
+      <div class="name"><h3>Recorder</h3><span class="path">recorder.py</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> The service remembers 600 seconds and no more. The recorder turns that into history.</p>
         <p><span class="lbl">What it does.</span> Every 2 seconds it reads <code>GET /presence</code> and turns the per-second records into stays: a second within 60 seconds of the same person, camera and zone extends the row, and a longer gap starts a new one. It also notes each change of a camera's state. It is its own process on purpose: when it or the database is down the cameras keep running, and after less than 600 seconds down it has lost nothing.</p>
@@ -489,7 +552,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <p><span class="lbl">Why it is there.</span> To run the pipeline and the service as one unit that can be restarted.</p>
         <p><span class="lbl">What it does.</span> An image with both, an entry script that builds the engines on the first start, and a health check that asks <code>/readyz</code>.</p>
         <p><span class="lbl">Why this choice.</span> TensorRT is taken from the host by default, which keeps the image at 662 MB; it can be put into the image instead. The engines are built on the first start, not in the image, because they are valid only for the GPU and the TensorRT version they were built on.</p>
-        <p class="limit"><span class="lbl">Limit.</span> No image was built since the service moved, and the image has no <code>psycopg</code>, so stored faces do not work in it yet.</p>
+        <p class="limit"><span class="lbl">Limit.</span> The image was built from this pipeline code on a T4 machine and ran there with the current service folder mounted over its own; it was not rebuilt with those service files in it. The image has no <code>psycopg</code>, so stored faces do not work in it yet.</p>
       </div>
     </div>
     <div class="piece">
@@ -497,7 +560,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       <div class="body">
         <p><span class="lbl">Why it is there.</span> Most of the service can be checked without a GPU or a camera.</p>
         <p><span class="lbl">What it does.</span> <code>fake_fastpipe.py</code> speaks the pipeline's interface with no GPU. <code>rtsp_server.py</code> plays clips as IP cameras. <code>faces_run.py</code> runs the stored-faces check against the real pipeline.</p>
-        <p><span class="lbl">Why this choice.</span> There is one GPU and it is not always reachable, so the pipeline's interface was copied in a small Python program. The service's 52 tests run against it in about 80 seconds on any machine.</p>
+        <p><span class="lbl">Why this choice.</span> There is one GPU and it is not always reachable, so the pipeline's interface was copied in a small Python program. The service's 66 tests run against it in about 90 seconds on any machine.</p>
       </div>
     </div>
   </section>
@@ -520,11 +583,24 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 
   <section class="notes">
     <h2>What was tested, and what was not</h2>
-    <p><span class="lbl">Tested.</span> On a Tesla T4 in the cloud, 6 December 2026, with one stand-in camera: a face was named and stored, came back after the service and the pipeline were both restarted, came back again after the pipeline was killed, and was then forgotten. The recorder ran beside it on the same database. All four test sets pass from the new folders.</p>
+    <p><span class="lbl">Tested, drawn video.</span> On a Tesla T4 in the cloud, 7 December 2026, the pipeline alone in a container of the image built from this code:</p>
+    <ul class="plain">
+      <li>8, 16 and 32 stand-in cameras at 720p 30 fps, with no video out, the camera's own video, and drawn video for 1, 4, 16, 24 and 32 of them. Every camera kept 29.9 results a second in every run. The table is in <code>docs/pipeline.md</code>.</li>
+      <li>The same runs on the code before the change: with no video and with the camera's own video, results, decoder load and memory are the same within the spread between runs.</li>
+      <li>One camera's drawn video decoded again with FFmpeg: 1280x720 H.264, no B-frames, a key frame every second, every frame numbered, boxes, track numbers, tags and zone outlines in the picture. The same for a pushed camera and for two video files (2560x1440 with B-frames; a 14-second file that ran on for 30 seconds).</li>
+      <li>Through the service on the T4, started by the image's entry script: a session with an IP camera, a clip on the service and an uploaded file, drawn video for all three, every video frame carrying the number of a result. After two named zones and one <code>enroll</code> the picture read <code>#241 E1001 - Gate</code>.</li>
+      <li>The page in Chrome on a Mac against that service: two cameras played with the boxes in the picture at 30 and 24 pictures a second, a frame on the screen 0.3 seconds after it reached the browser; a click on a face opened the name box for the track drawn there; a name and a zone made in the page appeared in the picture; an uploaded file played. One fault was found and fixed: the page stayed 0.7 to 0.9 seconds behind.</li>
+      <li>The service's 66 tests against the stand-in pipeline, and the page in Chrome on a Mac against the stand-in: drawn video from a webcam, a clip on the service, an uploaded file, upload errors, drawn video refused, <code>raw</code> mode, a camera list, a browser without a video decoder.</li>
+    </ul>
+    <p><span class="lbl">Tested before, not repeated.</span> Stored faces on a T4, 6 December 2026, with one stand-in camera: a face was named and stored, came back after the service and the pipeline were both restarted, came back again after the pipeline was killed, and was then forgotten. The recorder ran beside it on the same database.</p>
     <p><span class="lbl">Not tested.</span></p>
     <ul class="plain">
       <li>A real camera. Every camera so far was a recorded clip.</li>
-      <li>The Docker image and the laptop's start scripts since the move.</li>
+      <li>More than 32 watched cameras: where the encoder runs out is not known. More than three cameras with drawn video through the service, more than one viewer, and an H.265 camera with drawn video.</li>
+      <li>A browser other than Chrome on a Mac.</li>
+      <li>The laptop's GPU, where the driver limits how many encoder sessions may be open at once, and the laptop's start scripts since the move.</li>
+      <li>The Docker image rebuilt with the current service files in it. The image built from this pipeline code ran with the current service folder mounted over its own.</li>
+      <li>The stored-faces and recorder tests after this change, which need a database.</li>
       <li>More than one stored face on the GPU, and a database on another machine.</li>
     </ul>
     <p><span class="lbl">Not built.</span></p>

@@ -4,9 +4,11 @@ The service takes live video from up to 16 cameras and returns, for every frame,
 ID, a name and a zone for each. It also keeps a per-second summary of who is in each camera and zone. This page says
 what each endpoint does and what the data looks like.
 
-A camera is either an **IP camera** the service reads itself over RTSP, or video a client **pushes** over the
-WebSocket. Both kinds can be in the same session. On request the service also passes an IP camera's video on, about
-a second at a time, with every frame numbered like its result.
+A camera is an **IP camera** the service reads itself over RTSP, a **video file** the service reads itself (a clip
+stored on the server, or a file a client uploaded), or video a client **pushes** over the WebSocket. All kinds can be
+in the same session. On request the service sends a camera's video back with the boxes, names and zone outlines
+already drawn in the picture (every kind of camera), or, in the older `raw` mode, an IP camera's own video as it came.
+Every frame is numbered like its result.
 
 The cameras are either named by the client that starts a session, or listed in a file the service reads when it
 starts (`FP_CAMERAS`); it then keeps them running by itself, with or without a client. With `FP_CAMERAS_EDIT` a
@@ -18,7 +20,9 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 
 | Endpoint | Type | What it does | What comes back |
 |---|---|---|---|
-| `/ws` | WebSocket | The main one. Video and commands go in, results come out | One JSON message per frame, plus events, plus an IP camera's video when asked for |
+| `/ws` | WebSocket | The main one. Video and commands go in, results come out | One JSON message per frame, plus events, plus a camera's video when asked for |
+| `/config` | GET | What the page may rely on before it starts a session: video mode, uploads | JSON |
+| `/upload` | POST | Stores a video file on the server, so a session can play it as a camera | JSON with the file's id |
 | `/presence` | GET | Who is in each camera and zone, second by second | JSON list, one record per camera and zone per second |
 | `/` | GET | The camera test page | HTML |
 | `/clips` | GET | Lists the test clips stored on the GPU machine | JSON list of file names |
@@ -29,7 +33,8 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 ## How a session goes
 
 1. Open the WebSocket at `ws://<host>:8765/ws`.
-2. Send `start` with the cameras: IP camera addresses, or a number of cameras you will push video for.
+2. Send `start` with the cameras: IP camera addresses, clips or uploaded files, or a number of cameras you will push
+   video for.
 3. Wait for the `ready` event (about 6 seconds: the models load).
 4. For pushed cameras, send video frames. At any time, also send `zones`, `enroll`, `forget`, `camera` or `video`.
 5. Receive one result message per frame of every camera, and read `GET /presence` for the per-second summary.
@@ -97,7 +102,7 @@ the connection stays open. A single message may be at most 64 MB; a larger one c
 ### `start`
 
 ```json
-{"op":"start","sources":[{"url":"rtsp://user:password@192.168.1.20:554/stream1","id":"gate"},"rtsp://192.168.1.21/live",null]}
+{"op":"start","sources":[{"url":"rtsp://user:password@192.168.1.20:554/stream1","id":"gate"},"rtsp://192.168.1.21/live",null,{"clip":"door.mp4"},{"upload":"0123456789abcdef0123456789abcdef.mp4","id":"hall"}]}
 ```
 ```json
 {"op":"start","cams":2,"zoom":1.0}
@@ -105,7 +110,7 @@ the connection stays open. A single message may be at most 64 MB; a larger one c
 
 | Field | Meaning |
 |---|---|
-| `sources` | One entry per camera, in camera order (camera 0 first). An RTSP address, or `{"url": ..., "id": ...}` to also give the camera the name `GET /presence` reports as `CamID`, or `null` for a camera you push video for (or attach later with `camera`). `{"id": ...}` alone is a pushed camera with a name |
+| `sources` | One entry per camera, in camera order (camera 0 first). A source is `null`, an RTSP address, or an object with an optional `id` and at most one of `url`, `clip`, `upload` (below). `null` is a camera you push video for (or attach later with `camera`). `id` is the name `GET /presence` reports as `CamID`; `{"id": ...}` alone is a pushed camera with a name |
 | `cams` | Used when there is no `sources`: the number of cameras, all pushed. With neither, the session has one pushed camera |
 | `zoom` | 0.2 to 1.0, default 1.0. Use 0.5 when faces fill the picture (a webcam at arm's length): the detector misses faces wider than about 400 px, so this shrinks the picture for the detector only |
 
@@ -115,6 +120,19 @@ start with extra `null` entries.
 The service answers with `ready` when it can take frames. Frames sent before `ready` are dropped. Each IP camera
 then gets its own `camera` event when it connects.
 
+- `url` is an RTSP address, read over the network by the pipeline.
+- `clip` is the name of a video file in the server's clips folder (`FP_CLIPS`), one of the names `GET /clips` lists
+  (`{"clip":"door.mp4"}`). The name is letters, digits, `_`, `.` and `-` and ends in `.mp4`. It must be a plain file
+  whose real path is inside the folder; a name with a path in it, or a link that points out of the folder, is refused.
+- `upload` is an id that `POST /upload` gave (`{"upload":"<32 hex characters>.mp4"}`).
+- A clip or an upload is read by the pipeline itself and played at the file's own frame rate; at its end it starts
+  again from the beginning. It is reported like an IP camera: it gets `camera` events (`online`, with the file's size,
+  frame rate and codec) and shows in `/readyz` under `cameras`. The page sends no video for it, and a pushed frame for
+  its slot is ignored. The path on the server never goes to a client: not in an answer, an error or a `camera` event.
+- A clip or an upload is for a session a client starts. The `FP_CAMERAS` file and `camera_add` take RTSP cameras
+  only and refuse an entry with `clip` or `upload`.
+- A source with more than one of `url`, `clip` and `upload`, a name or id that is not as described, or a file that is
+  not there is answered with `error`, and nothing changes.
 - An address is `rtsp://` or `rtsps://` followed by up to 480 plain (printable ASCII) characters, no blanks. An `id`
   is 1 to 64 plain characters.
 - A `start` that breaks one of these rules is answered with `error` and changes nothing: a session that is running
@@ -130,16 +148,20 @@ then gets its own `camera` event when it connects.
 ```
 
 Attaches an IP camera to a camera slot while the session runs, or swaps the one that is there. `"url": null` detaches
-it; the slot then takes pushed video again. The other cameras carry on untouched.
+it; the slot then takes pushed video again. The other cameras carry on untouched. Instead of `url` the request may
+carry `"clip": "door.mp4"` or `"upload": "<id>"`, to play a file in that slot (same rules as in `start`).
 
 | Field | Meaning |
 |---|---|
 | `cam` | The camera slot, 0 to one less than the session's camera count |
 | `url` | The RTSP address, or `null` to detach |
+| `clip`, `upload` | Instead of `url`: a clip or an uploaded file, as in `start`. At most one of the three |
 | `id` | Optional name for `GET /presence`. Left out, the slot keeps the name it had |
 
 The service answers with `camera` events as the camera connects; a detach is answered with `offline` and the detail
 `detached`. A bad request is answered with a `camera` event whose `state` is `rejected`; the session carries on.
+The slot's video subscriptions end when its camera is changed (see `video`). An upload that the slot no longer plays
+is deleted.
 
 **How an IP camera is read:**
 
@@ -167,7 +189,7 @@ One message is one frame of one camera: an 8-byte header, then the frame.
 
 The video must be H.264, at up to 30 frames per second, and each camera's stream must begin with a key frame. Send
 1280x720: the test page does, and it is the only size tested for pushed video. A frame for a slot that an IP camera
-holds, or for a slot the session does not have, is ignored without an answer.
+holds (a file counts as a camera here), or for a slot the session does not have, is ignored without an answer.
 
 ### `zones`
 
@@ -182,7 +204,7 @@ Sets the zones of one camera, replacing the ones it had. Send an empty list to c
 | `cam` | Camera number |
 | `id` | The zone's number, 1 to 255. This is what comes back as `zone` |
 | `pts` | The corners of the zone, each `[x, y]` as a fraction of the frame: `[0,0]` is top-left, `[1,1]` is bottom-right. At least 3 corners, at most 256 |
-| `name` | Optional, up to 60 characters. The service keeps it with the zone and shows it to other viewers; results and `GET /presence` use the number |
+| `name` | Optional, up to 60 characters. The service keeps it with the zone and shows it to other viewers; results and `GET /presence` use the number. In drawn video the name is written beside the zone's outline (without it, `Zone <id>`) |
 
 A face is in the zone that lies under the **centre of its box**. Where zones overlap, the one later in the list wins.
 The service answers with a `zones` event; sent before `ready`, the zones are applied and the event sent once the
@@ -205,7 +227,7 @@ with it, and results show `label` 2 wherever the comparison matches.
 |---|---|
 | `cam`, `track` | The face to store, taken from a result |
 | `label` | The number to store it under, 0 to 299 |
-| `name` | Optional. The name `GET /presence` lists this person under, up to 60 characters. Without it they are `user_2` |
+| `name` | Optional. The name `GET /presence` lists this person under, up to 60 characters. Without it they are `user_2`. It is also written beside the face in drawn video |
 
 The service answers with `enrolled`, or with `enroll_failed` if the person left before the face could be taken
 (8 seconds). Stored faces last until the pipeline stops, unless the service keeps them in a database:
@@ -228,24 +250,54 @@ until then `GET /presence` counts it as a face with no name.
 {"op":"video","cam":0,"on":true}
 ```
 
-Asks for the video of an IP camera, or with `"on": false` stops it. The service answers
-`{"event":"video","cam":0,"state":"on","detail":""}` (`off`, or `rejected` with the reason in `detail`: no session,
-no such camera slot, or a slot that takes pushed video). From then on the camera's video arrives as binary messages,
-about one a second, until you turn it off, disconnect, or the camera in that slot is changed.
+Asks for a camera's video, or with `"on": false` stops it. What comes back depends on the service's video mode
+(`FP_VIDEO`, told to every client in `ready` and in `GET /config`):
 
-The video is the camera's own H.264 or H.265, not re-encoded, so it costs the GPU nothing and takes the camera's
-own bit rate (the test clips: 2.8 Mbit/s at 720p, 3.4 to 4.4 Mbit/s at 1080p). Nothing is sent while the camera is
-offline. `on` may be sent before `ready`; the video starts when the camera is online.
+- **`drawn`, the default.** The video of **every** camera slot can be had: pushed, IP camera or file. The pipeline
+  draws the boxes, names and zone outlines into the picture and encodes it again (H.264, on the GPU). The page only
+  plays it.
+- **`raw`.** Only an IP camera's own video, not re-encoded, as before. A pushed slot or a slot playing a file is
+  `rejected`.
 
-### An IP camera's video (binary, received)
+The service always answers:
 
-One message holds about one second of one camera. All numbers are little-endian.
+```json
+{"event":"video","cam":0,"state":"on","drawn":true,"detail":""}
+```
+
+| Field | Meaning |
+|---|---|
+| `state` | `on` or `off` as asked, or `rejected` |
+| `drawn` | `true` in `drawn` mode, `false` in `raw` mode. The same on every `video` event |
+| `detail` | Empty, or why: no session, no such camera slot, a slot that takes pushed video or plays a file (`raw` mode only), or why the pipeline cannot draw this camera (below) |
+
+From then on the camera's video arrives as binary messages until you turn it off, disconnect, or the camera in that
+slot is changed (then you get `state` `off` with a `detail`). `on` may be sent before `ready`. In `raw` mode nothing
+is sent while the camera is offline.
+
+**If the pipeline cannot make the drawn video of a camera** it prints a `video_failed` event and does not try again
+for that camera. The service does not pass that line on. The clients that took that camera's video get
+`{"event":"video","cam":k,"state":"off","drawn":true,"detail":"<why>"}`, and a later `on` for the same slot is
+`rejected` with the same `detail`, until the camera in that slot is changed or the pipeline is started again. The
+reasons the pipeline gives: this build of FFmpeg has no `h264_nvenc` encoder; the GPU's encoder did not open (the
+driver's encode library is missing, or the GPU has no encoder session left); the video is not 8-bit 4:2:0; no GPU
+memory for the copies of the frames; the encoder refused a frame; the video files could not be written. Paths and
+camera addresses are blanked in `detail`, which is cut at 200 characters.
+
+Drawn video costs the GPU one encoder per camera somebody watches. Its numbers are in [pipeline.md](pipeline.md).
+`raw` video costs the GPU nothing and takes the camera's own bit rate (the test clips: 2.8 Mbit/s at 720p, 3.4 to
+4.4 Mbit/s at 1080p).
+
+### A camera's video (binary, received)
+
+One message holds a piece of one camera's video: about one second in `raw` mode, about 0.2 second in `drawn` mode.
+All numbers are little-endian.
 
 | Bytes | Type | Meaning |
 |---|---|---|
 | 0-3 | text | `FPV1` |
 | 4 | unsigned 8-bit | Camera slot |
-| 5 | unsigned 8-bit | Codec: 1 is H.264, 2 is H.265 |
+| 5 | unsigned 8-bit | Codec. Low 7 bits: 1 is H.264, 2 is H.265. **Bit 0x80 set: the boxes are drawn in the picture** |
 | 6-7 | unsigned 16-bit | `n`, the number of frames in this message |
 | 8-9, 10-11 | unsigned 16-bit | Frame width and height in pixels |
 | 12-15 | unsigned 32-bit | Frames per second, times 1000 |
@@ -255,15 +307,32 @@ One message holds about one second of one camera. All numbers are little-endian.
 
 How to use it:
 
-- **A frame's number is the `seq` of its result line.** Results arrive first, the video about a second later, so
-  keep each camera's recent results and look them up by number when a frame is decoded.
+- **A frame's number is the `seq` of its result line.** Results arrive first, the video after them, so keep each
+  camera's recent results and look them up by number when a frame is decoded (to know which face is under a click,
+  for example).
 - **Start decoding at a key frame.** A key frame has the stream's parameter sets in front of it, so nothing else is
-  needed to set up a decoder. A message starts with a key frame when the camera sent one in time; with a long gap
-  between key frames the first picture takes that long.
-- Frames are in the order the camera sent them, which is the order a decoder wants. With B-frames the numbers are
-  then not in rising order.
-- A message is cut after 1 second, earlier before a key frame (not before half a second), or at 240 frames or 6 MB.
-- After a camera reconnects, or changes its frame size, wait for the next key frame again.
+  needed to set up a decoder.
+- Frames are in the order they were encoded. After a camera reconnects, or changes its frame size, wait for the next
+  key frame again.
+- A message is never more than 240 frames or 6 MB.
+
+**Raw pieces** (codec byte 1 or 2): the camera's own frames, cut after 1 second, earlier before a key frame (not
+before half a second). A message starts with a key frame when the camera sent one in time; with a long gap between
+key frames the first picture takes that long. With B-frames the numbers are not in rising order.
+
+**Drawn pieces** (codec byte 0x81): the pipeline's own H.264 whatever the camera sends (the low 7 bits are always 1),
+no B-frames, one key frame a second. A message holds about 0.2 s of frames and is cut at each key frame. A piece
+that does not start with a key frame cannot start a decoder: skip it until one does. Boxes, track numbers, names and
+zone outlines are **already in the picture**; draw nothing over them. What is drawn:
+
+- Each zone, **outlined, not filled**, in the colour the page gives that zone number, with the zone's name or, if it
+  has none, `Zone N`, at its top-left corner.
+- Each face, a box with a tag above it: `#<track> <name>`, and when the face is in a zone, ` - <zone name>`. The name
+  is `...` before recognition has looked at the face, `Unknown` when it was looked at and is not a known person, the
+  name given with `enroll`, or `Person <label>` when the label has no name. The box and tag are in the zone's colour,
+  or white and black outside every zone. A tag is cut at 48 characters.
+- The font has ASCII only: every other character of a name is drawn as `?`.
+- A frame waits at most half a second for its own boxes; after that it goes out with the newest boxes there are.
 
 `index.html` does all of this with the browser's `VideoDecoder`.
 
@@ -283,7 +352,7 @@ Besides results, the service sends events. An event always has an `event` field;
 
 | Event | Example | When |
 |---|---|---|
-| `ready` | `{"event":"ready","cams":2,"w":1280,"h":720,"fps":30,"detect_fps":10}` | The models are loaded: start sending frames |
+| `ready` | `{"event":"ready","cams":2,"w":1280,"h":720,"fps":30,"detect_fps":10,"video":"drawn"}` | The models are loaded: start sending frames. The service adds `video`: `drawn` or `raw`, its video mode |
 | `camera` | `{"event":"camera","cam":0,"state":"online","w":1920,"h":1080,"fps":25,"codec":"h264","detail":""}` | An IP camera changed state. `online`: it is delivering video; `w`, `h` are the size its boxes are in. `offline`: `detail` says why and when the next try is, or `detached` after a `camera` command with `"url": null`. `rejected`: a `camera` command was refused |
 | `zones` | `{"event":"zones","cam":0,"count":2}` | A `zones` command was applied; `count` is how many zones the camera now has |
 | `enrolled` | `{"event":"enrolled","cam":0,"track":7,"label":2}` | The face was stored. The face itself (the pipeline adds it to this line) is never passed on |
@@ -291,7 +360,7 @@ Besides results, the service sends events. An event always has an `event` field;
 | `enroll_failed` | `{"event":"enroll_failed","cam":0,"track":7,"label":2}` | The face could not be stored within 8 seconds |
 | `log` | `{"event":"log","line":"[engine] ..."}` | A line the pipeline printed. For information only |
 | `stopped` | `{"event":"stopped","code":0}` | The session ended. `code` is the pipeline's exit code, 0 after a `stop`. `reason` is added when another client's `start` ended it. With a camera list: the pipeline ended and is started again in `restart_s` seconds; `reason` says why, and `code` is `null` when the pipeline could not be launched or when a client changed the camera list (`restart_s` is then 0) |
-| `video` | `{"event":"video","cam":0,"state":"on","detail":""}` | The answer to a `video` command; also sent with `off` when the camera in that slot was changed, or the camera list was |
+| `video` | `{"event":"video","cam":0,"state":"on","drawn":true,"detail":""}` | The answer to a `video` command; also sent with `off` when the camera in that slot was changed, the camera list was, or the pipeline cannot draw that camera's video |
 | `error` | `{"event":"error","message":"..."}` | The message you sent could not be carried out: a `start` that could not start the pipeline, a command with a wrong field, or a message that is not a command. The connection stays open |
 | `session`, `zones_set`, `cameras_saved` | | Only with a camera list: see the next section |
 
@@ -306,7 +375,8 @@ without a client:
  {"url": "rtsp://192.168.1.21/live", "id": "lobby"}]
 ```
 
-`url` is required; `id` and `zones` are optional and mean what they mean in `start` and `zones`. The list holds 1 to
+`url` is required and is an RTSP address (an entry with `clip` or `upload` is refused); `id` and `zones` are optional
+and mean what they mean in `start` and `zones`. The list holds 1 to
 `FP_MAX_CAMS` cameras and no `id` twice; a camera without `id` is named by its position (`"0"`, `"1"`, ...), and
 that name counts too. A list that cannot be used stops the service at start-up with a message that names the entry
 and the reason, never the address. The service reads the file once, when it starts.
@@ -318,19 +388,21 @@ What is different from a session a client starts:
 - A viewer first gets one `session` event, then every result and event of every camera:
 
   ```json
-  {"event":"session","standing":true,"editable":false,"ready":true,"cams":2,
+  {"event":"session","standing":true,"editable":false,"video":"drawn","ready":true,"cams":2,
    "cameras":[{"cam":0,"id":"gate","state":"online","w":1280,"h":720,"fps":30.0,"codec":"h264","detail":""},
               {"cam":1,"id":"lobby","state":"offline","w":0,"h":0,"fps":0,"codec":"","detail":"cannot connect: Connection refused; next try in 4 s"}],
    "zones":{"0":[{"id":1,"pts":[[0.0,0.0],[0.5,0.0],[0.5,1.0],[0.0,1.0]],"name":"Door"}]},
    "names":{"2":"Asha"}}
   ```
 
-  `ready` is false while the pipeline is starting. `zones` holds the cameras that have zones; `names` the stored
+  `video` is the video mode, as in `ready` (a viewer that connects while the pipeline is starting gets it here, and
+  again in `ready`). `ready` is false while the pipeline is starting. `zones` holds the cameras that have zones; `names` the stored
   faces by `label`. No address is in it. A camera that has not reported yet is `connecting`; while the pipeline is
   down every camera is `offline` with the detail `the pipeline is not running`. `editable` says whether clients may
   change the list (below).
 - A viewer may send `zones`, `enroll`, `forget` and `video`. `start`, `stop` and `camera` are answered with `error`, and
-  video frames a viewer pushes are ignored.
+  video frames a viewer pushes are ignored. `POST /upload` is answered with 409: there is no session a client could
+  play a file in.
 - What one viewer sets, all see: a `zones` command is passed on as
   `{"event":"zones_set","cam":0,"zones":[...]}`, and a name that was stored as `{"event":"name","label":2,"name":"Asha"}`.
 - **When the pipeline ends, the service starts it again**: after 2 seconds, then 4, 8, 16, and every 30 seconds from
@@ -357,7 +429,8 @@ Set `FP_CAMERAS_EDIT=1` as well and the file becomes the service's to write. The
 {"op":"camera_remove","cam":0,"id":"gate"}
 ```
 
-- `camera_add` puts a camera at the end of the list. `id` and `zones` are optional, as in the file.
+- `camera_add` puts a camera at the end of the list. `id` and `zones` are optional, as in the file. The list takes
+  RTSP cameras only: `clip` and `upload` are refused.
 - `camera_remove` takes out the camera in slot `cam`. `id` is optional: when it is given and that slot holds another
   camera by now (somebody else changed the list), nothing is removed.
 - The service checks the new list as it checks the file at start, writes the file, and **starts the pipeline again**
@@ -455,9 +528,76 @@ The rules:
 
 A `since` that is not a number is answered with HTTP 400.
 
+## `POST /upload`: a video file for a session
+
+Stores a video file on the server. The answer is an id to give to `start` or `camera` as `{"upload": id}`; the
+pipeline then plays the file as a camera. The body is the raw bytes of the file (not a form).
+
+```
+POST /upload
+X-FP-Upload: 1
+X-FP-Name: lobby.mov
+Content-Length: 8421377
+```
+```json
+{"upload":"0123456789abcdef0123456789abcdef.mov","bytes":8421377}
+```
+
+| Header | Meaning |
+|---|---|
+| `X-FP-Upload: 1` | Required. A custom header makes a browser ask first (a CORS preflight), which this server does not answer, so a page from another site cannot post a file through a visitor's browser |
+| `Content-Length` | Required. At most `FP_UPLOAD_MAX_MB` megabytes (default 512) |
+| `X-FP-Name` | Optional: the file's own name. Only its extension is used: `mp4`, `m4v`, `mov`, `mkv`, `webm`, `ts`, `h264` or `h265`, in any case. Without the header the file is taken as `mp4` |
+
+| Status | Meaning |
+|---|---|
+| 200 | Stored. The answer is `{"upload": "<32 hex characters>.<extension>", "bytes": n}` |
+| 400 | The body is empty, `Content-Length` is not a number, or the body ended before that many bytes (the client went away: nothing is kept) |
+| 403 | `X-FP-Upload: 1` is missing |
+| 404 | A POST to any other path |
+| 409 | The service runs a camera list (`FP_CAMERAS`), which takes no uploads. Or 8 files are stored and the running session plays all of them |
+| 411 | No `Content-Length`, or a chunked body |
+| 413 | Larger than `FP_UPLOAD_MAX_MB` |
+| 415 | `X-FP-Name` is given and its extension is not in the list (a name with no extension counts) |
+| 500 | The file could not be written. The reason is in the answer, without a path |
+
+Every answer except 200 is `{"error": "<reason>"}`, and the connection is closed after it. A body that is refused is
+not read, so a client that is still sending may see the connection reset instead of the status.
+
+- **At most 8 files are stored.** When a 9th arrives, the oldest one that no session plays is deleted. If the session
+  plays all 8, the 9th is refused with 409.
+- **An upload is deleted** when the session that plays it ends (stop, disconnect, another `start`), when a `camera`
+  command takes it out of its slot, and at every start of the service, which also empties the folder
+  (`<FP_PIPES>/uploads`, readable by the service's user only).
+- The file is not looked at when it is stored. If the pipeline cannot open or decode it, the slot's `camera` event is
+  `offline` with the reason.
+- The pipeline opens uploads and clips as plain files only: a file that names another file or a network address
+  (a playlist, for example) is not followed.
+- **There is no login.** Whoever can reach the port can fill the disk with up to 8 files of `FP_UPLOAD_MAX_MB`.
+
+## `GET /config`: what the service can do
+
+Answers 200 with JSON, with no session needed. A page reads it when it loads, to know whether it may send `clip`
+and `upload` sources (and so skip sending its own video) and which video mode to expect.
+
+```json
+{"video":"drawn","uploads":true,"upload_max_mb":512,"standing":false}
+```
+
+| Field | Meaning |
+|---|---|
+| `video` | `drawn` or `raw`: `FP_VIDEO` |
+| `uploads` | `false` when the service runs a camera list (`FP_CAMERAS`), because `POST /upload` is refused then. Otherwise `true` |
+| `upload_max_mb` | `FP_UPLOAD_MAX_MB`: the largest file `POST /upload` takes |
+| `standing` | `true` when the service runs a camera list |
+
+A service from before this endpoint answers 404; the page then behaves as it always did (boxes drawn by the page, no
+uploads).
+
 ## The other endpoints
 
-**`GET /clips`** returns the test clips available on the GPU machine:
+**`GET /clips`** returns the test clips available on the GPU machine (the `.mp4` files in `FP_CLIPS`; these are the
+names a `clip` source takes):
 
 ```json
 ["cam720_264_rot0.mp4","cam720_265_rot0.mp4","dense45_hevc_rot0.mp4"]
@@ -556,6 +696,8 @@ uses them and the full list of what was tested are in
 | HTTP 400 on `/ws` | The request was not a WebSocket upgrade |
 | HTTP 403 on `/ws` | The page that opened the WebSocket was not served by this service. A client that sends no `Origin` header, such as a script, is accepted |
 | HTTP 400 on `/presence` | `since` is not a number |
+| HTTP 403 on `/upload` | The `X-FP-Upload: 1` header is missing |
+| HTTP 409, 411, 413, 415 on `/upload` | See [`POST /upload`](#post-upload-a-video-file-for-a-session) |
 | HTTP 404 | No such path, or no such clip |
 | HTTP 503 on `/readyz` | The service cannot do its job; `failed` names why |
 | HTTP 416 on `/clip/<name>` | The byte range asked for is outside the file |
@@ -564,7 +706,8 @@ uses them and the full list of what was tested are in
 | `stopped` with `restart_s` | Camera list: the pipeline ended and is started again after that many seconds |
 | `error` after a command | The command was refused; `message` says which field is wrong. Nothing changed |
 | The connection closes by itself | You did not read fast enough: a client with 64 MB waiting, or more messages than 300 per camera slot of `FP_MAX_CAMS` (4,800 at the default, never fewer than 2,000), is closed, with or without video. The others are not held up. Or you sent a message larger than 64 MB |
-| `video` is `on` but no binary message comes | The camera is offline, it has not sent a full second yet, or its codec is neither H.264 nor H.265 |
+| `video` is `on` but no binary message comes | `raw` mode: the camera is offline, it has not sent a full second yet, or its codec is neither H.264 nor H.265. `drawn` mode: the camera sends no frames yet, or the pipeline failed to draw it (a `video` event `off` with a `detail` says so) |
+| `video` is `rejected` with the same `detail` as an earlier `off` | The pipeline could not make the drawn video of that camera and does not try again until the camera in the slot is changed |
 | No results after `ready` | Pushed video: check that the stream is H.264 and began with a key frame. IP camera: look at its `camera` events |
 | `camera` event `offline`, "cannot connect" or "no answer within 10 s" | The address, port or password is wrong, or the camera is not reachable from the GPU machine |
 | `camera` event `offline`, "connected, but no video within 10 s" or "no video for 5 s" | The camera accepted the connection and then sent nothing |
@@ -580,8 +723,16 @@ uses them and the full list of what was tested are in
   recorded clips served over RTSP by `test/rtsp_server.py`, never with a real camera.**
 - `rtsps://` encrypts the connection but does not check the camera's certificate, so it does not prove which
   device answered.
-- Video is passed on for IP cameras only, and only as the camera encoded it: a browser must be able to decode that
-  codec (H.265 is not in every browser).
+- Video comes back with the boxes drawn in it for every camera slot (`FP_VIDEO=drawn`, the default). The pipeline
+  encodes it again as H.264, one GPU encoder per camera somebody watches; if the GPU has no encoder left, that camera
+  gets a `video` event `off` with the reason. With `FP_VIDEO=raw` it is passed on for IP cameras only, as the camera
+  encoded it, and a browser must be able to decode that codec (H.265 is not in every browser).
+- Names and zone names in the drawn picture are ASCII: any other character is drawn as `?`. A tag is cut at 48
+  characters. Zones are outlined, not filled.
+- Video files (clips and uploads) are played in a loop at the frame rate they state. They are not tested for every
+  container; an upload the pipeline cannot open shows as an `offline` camera.
+- At most 8 uploaded files are stored, each up to `FP_UPLOAD_MAX_MB` (default 512 MB). They last until their
+  session ends. Clips and uploads are for a client's own session, not for the camera list.
 - On the test machine (RTX 3060 Laptop) 16, 32 and 48 IP cameras at 720p 30 fps kept every frame; 64 lost about a
   fifth. The numbers are in [service.md](service.md#ip-cameras-what-was-measured).
 - A camera address can carry a password. The service never prints or returns it, and keeps it in memory only,
@@ -604,8 +755,8 @@ through three plain channels:
 |---|---|
 | One named pipe per camera | Frames in. Each is `FPAU` (4 bytes), the byte count (unsigned 32-bit), the frame number (unsigned 64-bit), then the H.264 access unit. Little-endian |
 | Standard output | The result lines and the `ready`, `camera`, `zones`, `enrolled` and `enroll_failed` events, as shown above, one per line. `enrolled` also carries the stored face: `emb` (Base64 of the 512 half floats, 1024 bytes) and `img` (Base64 of the `img_w` x `img_h` RGB picture it was made from). `{"event":"face","label":2,"ok":true,"empty":false}` answers a `G` command |
-| Standard input | Commands, one per line: `Z <cam> <zones> {<id> <points> x y x y ...}` sets zones, `E <cam> <track> <label>` stores a face, `G <label> <Base64 of 1024 bytes>` loads one that was stored before (`G <label> -` empties the slot), `C <cam> <rtsp address>` reads that camera from the network (`C <cam> -` goes back to its pipe), `V <cam> <0 or 1>` turns that camera's video pieces off or on, `Q` stops (and so does the end of the input) |
-| Files in the `--live-video` folder | An IP camera's video, about a second per file, in the layout of the binary message above. Each is announced on standard output as `{"event":"video","cam":0,"file":"<path>","seq":510,"n":30,"key":1,"bytes":123456}`; the reader deletes the file, and the pipeline keeps only a camera's newest 4. The bridge never passes this event on, because it holds a path |
+| Standard input | Commands, one per line: `Z <cam> <zones> {<id> <points> x y x y ...}` sets zones, `E <cam> <track> <label>` stores a face, `G <label> <Base64 of 1024 bytes>` loads one that was stored before (`G <label> -` empties the slot), `C <cam> <address or path>` reads that camera from the network or from a file (the address is the rest of the line, so a path may hold blanks; an address with no `://` is a video file, played at its own frame rate and started again at its end; `C <cam> -` goes back to the camera's pipe), `V <cam> <0, 1 or 2>` sets that camera's video: 0 off, 1 the camera's own video pieces (network cameras), 2 pieces with the boxes drawn in the picture (every camera), `N <label> <Base64 of the name in UTF-8>` gives the name to write beside a face matched to that label in the drawn video (`N <label> -` removes it), `ZN <cam> <zone id> <Base64 of the name>` the same for a zone (a `Z` line for that camera clears its zone names, so send the `ZN` lines after it), `Q` stops (and so does the end of the input). `N` and `ZN` get no answer |
+| Files in the `--live-video` folder | A camera's video, in the layout of the binary message above. Mode 1: about a second per file, `cam<N>.<k>.fpv`, and the pipeline keeps a camera's newest 4. Mode 2: about 0.2 s per file, `cam<N>.d<k>.fpv`, codec byte 0x81, and the newest 20 are kept. Each is announced on standard output as `{"event":"video","cam":0,"file":"<path>","seq":510,"n":30,"key":1,"bytes":123456}`, with `,"drawn":1` added for mode 2; the reader deletes the file. If the pipeline cannot make drawn video for a camera it prints `{"event":"video_failed","cam":0,"detail":"..."}` and stops trying for that camera. The bridge never passes either line on, because they can hold a path |
 
 `test/live_run.py` is a working example of this; it runs pushed and IP cameras together. `GET /presence` is made by
 `presence.py` from the result lines, so it exists only with the bridge.

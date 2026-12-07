@@ -82,3 +82,27 @@ void launch_crop_prep(const CropReq* reqs, int n, __half* out, cudaStream_t s);
 
 // K4: L2-normalise embeddings, cosine vs L2-normalised gallery, arg-max per embedding
 void launch_match(const __half* emb, int n, const __half* gallery, int G, MatchOut* out, cudaStream_t s);
+
+// ---- drawing on a frame (video that leaves with the boxes in the picture: annotate.cpp)
+struct DrawSeg {                   // one straight line, `thick` pixels wide
+    float x0, y0, x1, y1;          // frame pixels
+    unsigned char y, u, v, thick;  // colour (as the frame stores it) and width
+};
+constexpr int TAG_CHARS = 48;
+struct DrawTag {                   // a filled rectangle with one line of text in it, 5x7 dots per character
+    int x, y;                      // top left corner, frame pixels (even numbers)
+    int len;                       // characters
+    int scale;                     // pixels per dot
+    unsigned char by, bu, bv;      // colour of the rectangle
+    unsigned char fy, fu, fv;      // colour of the text
+    unsigned char pad_[2];
+    char text[TAG_CHARS];          // ASCII 32..126; anything else is shown as '?'
+};
+inline int draw_tag_w(int len, int scale) { return (len * 6 + 3) * scale; }   // 2 dots left, 1 between characters
+inline int draw_tag_h(int scale) { return 9 * scale; }                        // 1 dot above and below
+constexpr int DRAW_SEGS = 2048, DRAW_TAGS = 192;
+
+// K9: lines and text tags written straight into an NV12 frame (y: w x h, uv: interleaved, half height).
+// max_len: the longest line in pixels along its longer axis, plus 1. tag_w, tag_h: the largest tag.
+void launch_draw(uint8_t* y, int pitch_y, uint8_t* uv, int pitch_uv, int w, int h, const DrawSeg* segs, int nseg,
+                 int max_len, const DrawTag* tags, int ntag, int tag_w, int tag_h, cudaStream_t s);

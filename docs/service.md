@@ -2,13 +2,15 @@
 
 `bridge.py` is the service in front of the GPU pipeline: it takes video from IP cameras (RTSP) or from a browser,
 and returns the faces, track IDs, names and zones for every frame, plus a per-second summary of who was where
-(`GET /presence`). It passes an IP camera's video on about a second at a time, and with a camera list
+(`GET /presence`). It sends a camera's video back with the boxes, names and zone outlines drawn in the picture
+(every kind of camera), it can read a video file on the server or one you upload as a camera, and with a camera list
 (`FP_CAMERAS`) it keeps the cameras running with nobody connected. `index.html` is a page for trying it: it shows
 each camera with its boxes and lets you draw zones. With a database (`FP_DB`) the faces you name are kept in
 PostgreSQL and loaded into the pipeline each time it starts. Every endpoint and data format is in
 [api.md](api.md). The service is in `fastpipe/service/`; its start scripts and tests are in `fastpipe-dev/live/`.
 
-Tested with recorded clips only, never with a real camera; what was measured is at the end of this page.
+Tested with recorded clips only, never with a real camera; what was measured is at the end of this page. The
+GPU results for drawn video are in [pipeline.md](pipeline.md).
 
 ## Run it
 
@@ -48,14 +50,20 @@ follows the engine.
 On the page:
 
 1. **Allow cameras**, then pick a source for Camera 1 and Camera 2: a Mac camera, a video file, a test clip stored
-   on the laptop, or **IP camera (RTSP address)**. The service reads an IP camera itself and sends its video back
-   a second at a time, so its picture is shown about 1.3 seconds late, each frame with its own boxes; until the
-   first key frame arrives, and in a browser that cannot decode the camera's codec, only the boxes are shown.
+   on the laptop, or **IP camera (RTSP address)**. The page asks the service what it can do (`GET /config`). When the
+   video mode is `drawn` and the browser has `VideoDecoder`, a test clip is read by the service from its own folder
+   and a video file from this computer is uploaded to the service (`POST /upload`) and read there; the page then
+   plays the video the service sends back, with the boxes already in it. In `raw` mode, and in a browser without
+   `VideoDecoder`, a clip or file is played by the page and its frames are pushed, as before. The service reads an
+   IP camera itself in both modes. In `raw` mode its video comes back as the camera encoded it, about a second at a
+   time, shown about 1.3 seconds late with each frame's own boxes, drawn by the page; until the first key frame
+   arrives, and in a browser that cannot decode the camera's codec, only the boxes are shown.
    `?cams=8` in the page address gives 8 panels (1 to 64).
 2. **Draw zone**: click each corner on the video; double-click, press Enter or click the first corner to finish.
    Zones can be drawn before or while the pipeline runs, renamed and deleted. They are remembered per camera slot,
    in that browser.
-3. **Start pipeline**. After about 6 seconds boxes appear. Each box shows `#track-id name · zone`.
+3. **Start pipeline**. After about 6 seconds boxes appear. Each box shows `#track-id name · zone` (in drawn
+   video the pipeline writes `#track name - zone`, ASCII only).
    **Faces are** (top bar) tells the detector how big faces are, for the whole session. *Auto* picks close-up when
    any panel is a Mac camera, and far away otherwise (clips, files, IP cameras). The detector misses faces wider
    than about 400 px of the 720p picture, so close-up shrinks the picture by half for the detector only (*very
@@ -94,9 +102,21 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
   [api.md](api.md#faces-kept-in-a-database-fp_db).
 - An IP camera skips the browser: `fastpipe` connects to it (RTSP over TCP), decodes its own codec, size and frame
   rate on the GPU, and connects again by itself when the stream drops. Cameras of different sizes share a session.
-- An IP camera's video comes back as the camera encoded it: `fastpipe` writes the compressed frames to a file about
-  once a second, each with the number of its result line, and the bridge sends that file to the clients that asked
-  for it (`video` command). The page decodes it with the browser's `VideoDecoder`. Nothing is re-encoded.
+- **Drawn video** (`FP_VIDEO=drawn`, the default) works for every camera, pushed ones too. For each camera somebody
+  watches, `fastpipe` keeps a copy of every decoded frame on the GPU, waits for that frame's result, draws the zone
+  outlines, the face boxes and their tags (`#track name - zone`) into the copy, encodes it as H.264 with the GPU's
+  encoder, and writes the encoded frames to a file about every 0.2 s, each with the number of its result line. The
+  bridge sends each file as one binary message to the clients that asked (`video` command). The page only plays it
+  with `VideoDecoder`. If the encoder cannot open, the clients get a `video` event `off` with the reason. Names
+  reach the pipeline as `N` lines, zone names as `ZN` lines.
+- **Raw video** (`FP_VIDEO=raw`) is for IP cameras only: `fastpipe` writes the camera's own compressed frames to a
+  file about once a second, each with the number of its result line, and the bridge sends that file to the
+  clients that asked. The page decodes it with `VideoDecoder` and draws the boxes itself. Nothing is re-encoded.
+- **A video file as a camera.** A source may be `{"clip": "<name>"}`, a file in the server's clips folder, or
+  `{"upload": "<id>"}`, a file a client sent with `POST /upload` (at most 8 stored, each up to `FP_UPLOAD_MAX_MB`).
+  The bridge turns the name or id into a real path inside the right folder and gives `fastpipe` `C <cam> <path>`;
+  the pipeline plays the file at its own frame rate, starts again at its end, and reports it like an IP camera. The
+  path never goes to a client. An upload is deleted when its session ends.
 - With `FP_CAMERAS=<file>` the bridge starts the cameras in that file by itself and starts `fastpipe` again when it
   ends (after 2, 4, 8, 16, then every 30 seconds). Clients cannot start, stop or change cameras; they watch, and
   may set zones, name faces and take video.
@@ -123,18 +143,18 @@ camera -> 1280x720 -> H.264 encoder --WebSocket over ssh--> bridge.py --pipe--> 
 | File | Runs on | Purpose |
 |---|---|---|
 | `start.sh` | Mac | Copy, start and tunnel |
-| `index.html` | browser | The page |
-| `bridge.py` | laptop (WSL) | The service: WebSocket, camera pipes, IP camera commands, video pieces, the camera list, `/presence`, health probes; Python standard library only, unless `FP_DB` is set |
+| `index.html` | browser | The page. Reads `/config`; plays drawn video; can use a server clip or upload a file; falls back to the older behaviour (boxes drawn by the page) when the service has no `/config` or the browser has no `VideoDecoder` |
+| `bridge.py` | laptop (WSL) | The service: WebSocket, camera pipes, IP camera, clip and upload sources, `POST /upload`, `GET /config`, video pieces (drawn or raw), names for the pipeline, the camera list, `/presence`, health probes; Python standard library only, unless `FP_DB` is set |
 | `presence.py` | laptop (WSL) | Who was in each camera and zone, second by second; used by `bridge.py` |
 | `faces.py` | laptop (WSL) | The stored faces in PostgreSQL: loads them, writes new ones, deletes forgotten ones; used by `bridge.py` when `FP_DB` is set; needs `psycopg` 3 |
 | `wsl_run.sh` | laptop (WSL) | Stops an old session, starts the bridge |
 | `test/test_client.mjs` | Mac | Check without a browser or a camera |
 | `test/livefeed.py` | laptop (WSL) | Feed a file straight into `fastpipe --live` and print what comes back |
 | `test/rtsp_server.py` | laptop (WSL) | Stand-in IP cameras: serves H.264 and H.265 files over RTSP (TCP, UDP or TLS); can drop the stream, state a wrong frame rate, change frame size, or leave the parameter sets out of the video |
-| `test/live_run.py` | laptop (WSL) | Runs `fastpipe --live` on a mix of pushed and IP cameras, checks zones and video pieces, compares two runs box by box |
+| `test/live_run.py` | laptop (WSL) | Runs `fastpipe --live` on a mix of pushed cameras, IP cameras and video files (`file:/path/clip.mp4`, read by the pipeline at its frame rate, in a loop), checks zones and video pieces, compares two runs box by box. `--video` takes the cameras' own video, `--video-drawn` the video with boxes drawn (pushed cameras too) and prints how late it is, `--video-cams K` asks for the first K cameras only |
 | `test/rtsp_session.py` | laptop (WSL) | Runs one session of IP cameras through the service, or attaches to a camera list's session (`--watch`), and prints its events, video pieces, `/readyz` and `/presence` |
-| `test/fake_fastpipe.py` | anywhere | A stand-in for `fastpipe --live` with no GPU: same command line, control lines, events and video pieces |
-| `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`, 52 tests, about 80 seconds) |
+| `test/fake_fastpipe.py` | anywhere | A stand-in for `fastpipe --live` with no GPU: same command line, control lines (`C` with a path, `V` 0 to 2, `N`, `ZN`), events and video pieces. Its drawn pieces (`cam<N>.d<k>.fpv`, codec byte 0x81) hold canned frames with no boxes in them. `FAKE_VIDEO_FAIL=<text>` makes it answer `V <cam> 2` with `video_failed` |
+| `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`, 66 tests, about 90 seconds) |
 | `test/test_presence.py` | anywhere | Unit tests of `presence.py` (`python3 test/test_presence.py`) |
 | `test/test_faces.py` | anywhere | Tests of the stored faces against the stand-in pipeline (15 tests, about 30 seconds). All but three need `psycopg` and a PostgreSQL at `FP_TEST_DB`, and are skipped without them |
 | `test/faces_run.py` | GPU machine | The same on the real pipeline: names a face, reads its row, stops and starts everything, kills `fastpipe`, forgets the face, and reports each step |
@@ -228,8 +248,10 @@ Environment variables of `bridge.py`:
 | `FP_BIN` | `/root/fastpipe/build/fastpipe` | The pipeline binary |
 | `FP_ENGINES` | `/root/fastpipe/engines` | Folder with the engines and `.thr` files |
 | `FP_REC` | `rec_edgeface_s_fp16.plan` | Recogniser engine |
-| `FP_CLIPS` | `/mnt/e/bench` | Folder with the test clips the page lists |
-| `FP_PIPES` | `/tmp/fplive` | Working folder: the camera pipes, the video pieces on their way to clients (deleted as they are sent; left-over ones are removed at every start of the pipeline) and the self-check's files |
+| `FP_CLIPS` | `/mnt/e/bench` | Folder with the test clips the page lists. A `clip` source may name any `.mp4` file in it |
+| `FP_PIPES` | `/tmp/fplive` | Working folder: the camera pipes, the video pieces on their way to clients (deleted as they are sent; left-over ones, drawn ones too, are removed at every start of the pipeline), the uploads (`uploads/`, emptied when the bridge starts) and the self-check's files |
+| `FP_VIDEO` | `drawn` | `drawn`: the pipeline draws boxes, names and zone outlines into the video and encodes it again, for every camera slot. `raw`: the camera's own video, for IP cameras only, and the page draws the boxes. Anything else: the bridge does not start. Clients are told in `ready`, in the `session` event and in `GET /config` |
+| `FP_UPLOAD_MAX_MB` | `512` | Largest body `POST /upload` takes. Up to 8 uploads are stored, in `<FP_PIPES>/uploads` |
 | `FP_MAX_CAMS` | `16` | Most cameras one session may ask for, 1 to 64. Not a number: the bridge does not start |
 | `FP_CAMERAS` | unset | A JSON file with the cameras the service runs by itself: `[{"url": "rtsp://...", "id": "gate", "zones": [...]}]`. Clients then cannot start or stop anything. The file holds camera passwords, so keep it private. The format and the rules are in [api.md](api.md) |
 | `FP_CAMERAS_EDIT` | `0` | `1`, with `FP_CAMERAS`: clients may add and remove cameras, and the bridge writes the file (new file: readable by its owner only). The file may then be missing or `[]` at start. Every change starts the pipeline again. There is no login: whoever can reach the port can change the list |
@@ -244,6 +266,13 @@ Environment variables of `bridge.py`:
 | `FP_SELFCHECK` | `0` | `1` (anything but empty or `0`): run the start-up self-check |
 | `FP_SELFCHECK_TIMEOUT_S` | `120` | Seconds the self-check waits for `ready` |
 | `FP_WATCH_STDIN` | unset | Set by `wsl_run.sh`: exit when the ssh connection that started the bridge goes away |
+
+Read by `fastpipe`, not by the bridge (set them in the pipeline's environment):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FP_DRAW_PRESET` | `p1` | The GPU encoder's preset for drawn video, `p1` (fastest) to `p7` |
+| `FP_DRAW_KBPS` | by picture size | The bit rate of drawn video per camera, in kbit/s. Without it: width x height x frame rate x 0.08 bits a second, held between 0.4 and 16 Mbit/s |
 
 **The bridge has no login.** With `FP_HOST=0.0.0.0`, anyone who can reach the port can run the pipeline and read
 the probes. A browser page may open the WebSocket only when the bridge itself served it (the `Origin` header must
@@ -276,8 +305,14 @@ To try the service and the page with no GPU at all, on any machine: make `FP_BIN
 - Up to 16 cameras in one session (`FP_MAX_CAMS`, at most 64); the page shows 2 unless opened with `?cams=N`.
 - One session at a time. A session a client starts ends when that client disconnects, IP cameras included; a camera
   list (`FP_CAMERAS`) keeps running.
-- Video comes back for IP cameras only, as the camera encoded it. The page needs a browser with `VideoDecoder` for
-  that codec; it was tried in Chromium on a Mac only.
+- Video comes back for every camera slot with the boxes drawn in (`FP_VIDEO=drawn`), as H.264 from the GPU's
+  encoder: one encoder session for each camera somebody watches. With `FP_VIDEO=raw`, for IP cameras only, as the
+  camera encoded it. Either way the page needs a browser with `VideoDecoder`; it was tried in Chromium on a Mac only.
+  GPU results for drawn video are in [pipeline.md](pipeline.md).
+- Names and zone names in drawn video are ASCII; other characters become `?`. Zones are outlined, not filled.
+- Clips and uploaded files are for a client's own session, not for `FP_CAMERAS`. At most 8 uploads are stored, each
+  up to `FP_UPLOAD_MAX_MB`; they last until the session that plays them ends. There is no login on `POST /upload`.
+- A clip or an upload is played in a loop at the frame rate it states; the container formats were not all tried.
 - Names do not survive a restart of the pipeline, unless `FP_DB` is set. Zones set by a client do not survive a restart of the service,
   except with `FP_CAMERAS_EDIT`, which writes them to the camera list.
 - Adding or removing a camera (`FP_CAMERAS_EDIT`) starts the pipeline again: every camera stops for about 10
@@ -319,6 +354,7 @@ On the test laptop (RTX 3060 Laptop), with `test/rtsp_server.py` serving recorde
 | The pipeline killed inside that container | `restarting` one second later, all 16 cameras online again within 20 s; Docker kept calling the container `healthy` |
 | Camera list changed by a client (`FP_CAMERAS_EDIT`), the file missing at start: three cameras added one by one (H.264 720p, H.265 1080p, H.264 1080p), zones set, the first removed | Each change was saved within 0.1 to 2.2 s; every camera gave results again 8.4 to 9.5 s after it. A second camera with a used id was refused. Zones moved with their camera to its new place and were in the file; video came 1.0 s after it was asked for; `/presence` kept the removed camera's records. The file was readable by its owner only, and no address was in the log |
 | The service started again on the file it wrote, nobody connected | Both cameras online and `/presence` filling 15 s later |
+| Video with the boxes drawn, on a Tesla T4 (7 December 2026, pipeline alone, 8 to 32 cameras) | Every camera kept 29.9 results a second with all 32 watched; the encoder was 77% busy; a drawn frame was 0.26 s old when its piece was read, against 1.0 s for the camera's own video. Through the bridge: three cameras (IP camera, clip, upload), every video frame numbered, names and zone names in the picture. The table is in [pipeline.md](pipeline.md#video-with-the-boxes-drawn-before-and-after) |
 | 48 cameras started at once: the frame rate each is announced with | First container run: 8 of the 48 were "corrected" to a wrong rate (38 instead of 30), because frames were still arriving in a backlog while the rate was measured. After the change (a second measurement has to agree): all 48 announced once at 30 fps, pipeline alone and through the container (29.9 results a second each, GPU 76%, video decoder 90%) |
 | Faces kept in PostgreSQL (`FP_DB`), on a Tesla T4 in the cloud, one stand-in camera, `test/faces_run.py`, 6 December 2026 | A named face was stored with its 112x112 picture, both encrypted (1,092 bytes for the 1,024-byte embedding; opened with the key it had length 1.0000). Service and pipeline stopped and started: the person was named again with the camera's first result, nobody having named them. `fastpipe` killed: the same. `forget`: no result carried the label in the next 6 s and the row was gone. Neither the key nor an embedding was in the service's log |
 | The recorder beside it, on the same database | 4 stays of the named person on the camera, joined to the person row the service had made |
@@ -329,13 +365,29 @@ the GPU's memory rose in steps from 1,633 to 1,701 MiB over the first 11 minutes
 and a TensorRT context the first time each batch size occurs and keeps them, which fits a rise that stops. No run
 longer than 15 minutes was made.
 
+**The page and the real pipeline** (7 December 2026, Chrome on a Mac, a Tesla T4 through an ssh tunnel, the
+service started by the image's entry script). An IP camera and a 2560x1440 clip on the service played side by
+side with the boxes in the picture, at 30 and 24 pictures a second. A frame was on the screen 0.3 seconds after it
+reached the browser (median over 60 seconds; 95% within 0.5 s; no gap between pictures over 0.2 s; the decoder
+never restarted). A click on a face opened the name box for the track drawn at that spot, three times of three.
+A name given in the page was in the picture 0.8 seconds later; a zone drawn and named in the page was outlined
+and named in the picture. An uploaded file played. After 22 seconds in a background tab the picture was live again
+about 2.5 seconds after the tab came back. One fault was found and fixed there: the page stayed 0.7 to 0.9 seconds
+behind, because it only sped up above 0.6 seconds of waiting video; it now holds about 0.25 seconds.
+
+**The page and the stand-in pipeline** (7 December 2026, Chrome on a Mac, no GPU). Tried: drawn mode with a
+webcam, a clip read by the service, an uploaded file, upload errors (415, 413, and the page's own size check), drawn
+video refused by the service, `raw` mode, a camera list with a camera added from the page, and a browser with
+no `VideoDecoder`. The 66 tests of `test/test_bridge.py` cover the service side against the stand-in (about 90
+seconds).
+
 **Not tested:**
 
 - A real IP camera, and a camera over a real network: every camera was a recorded clip served on the same machine,
   so no packet was lost or delayed, over TCP or UDP.
-- The page showing IP-camera video from the GPU. The page was tried against the stand-in pipeline on a Mac, with a
-  real H.264 clip; H.265 was never played in it. On the GPU the video pieces were checked by `test/rtsp_session.py`
-  and decoded with FFmpeg.
+- The page showing `raw` video from the GPU, and H.265 in the page at all. Drawn video from the GPU was played
+  in the page with two cameras and one viewer, no more. A Mac camera was not pushed to the GPU service with
+  drawn video (only to the stand-in).
 - Browsers other than Chromium on a Mac.
 - On the GPU, a second restart in a row: the waits of 4 seconds and longer, and the return to 2 seconds after a
   good run, were tried with the stand-in pipeline only (`test/test_bridge.py`).
@@ -343,6 +395,10 @@ longer than 15 minutes was made.
   a Mac; on the GPU the commands were sent by a script. `FP_CAMERAS_EDIT` was not run in the container, and not
   with two clients changing the list at once on the GPU, nor with more than three cameras.
 - A run of hours, and more than one viewer taking video at once on the GPU.
+- The page against a service that has no `/config`, a dropped connection or a camera going offline during drawn
+  play, and the page's message when an upload ends in a network error.
+- Drawn video with more than three cameras through the service. The pipeline alone ran 32:
+  see [pipeline.md](pipeline.md#video-with-the-boxes-drawn-before-and-after).
 - `start.sh` and `wsl_run.sh` since the service moved to `fastpipe/service/`: they copy to and start from the
   new folder (`E:\bench\fastpipe\service` on the laptop), and the laptop was not reachable to try it. The tests
   and the T4 run were repeated from the new folders.

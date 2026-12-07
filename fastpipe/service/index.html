@@ -154,6 +154,15 @@ let nextLabel = 0;
 const names = new Map();               // gallery label -> name (lasts until the pipeline is stopped)
 const panels = [];
 let devices = [], clips = [];
+// what the service says it can do (GET /config); an older service has none, and then the page works as it always did
+let config = { video: 'raw', uploads: false, upload_max_mb: 0, standing: false };
+const configReady = fetch('/config').then((r) => (r.ok ? r.json() : null)).then((c) => {
+  if (c && typeof c === 'object') config = { ...config, ...c };
+}).catch(() => {});
+// "drawn": the service puts boxes, names and zone outlines into the video it sends back; this page only plays it
+const drawn = () => config.video === 'drawn';
+// the service reads clips and uploaded files itself only when this page can play its video
+const serverFiles = () => drawn() && 'VideoDecoder' in window;
 
 function toast(msg, ms = 3500) {
   const t = $('#toast');
@@ -162,7 +171,8 @@ function toast(msg, ms = 3500) {
   clearTimeout(toast.h);
   toast.h = setTimeout(() => t.classList.remove('show'), ms);
 }
-// ---------- IP camera video: the service sends it about a second at a time, as the camera encoded it
+// ---------- the service's video: about a second at a time as the camera encoded it ("raw"), or about 0.2 s at a time with
+// the boxes already in the picture ("drawn", bit 0x80 of the codec byte)
 // first NAL unit of an Annex B frame for which want(type) is true
 function findNal(au, hevc, want) {
   for (let i = 0; i + 4 < au.length; i++) {
@@ -210,11 +220,19 @@ class Panel {
     this.i = i;
     this.pipe = -1;                    // camera index inside the pipeline while running
     this.rtsp = null;                  // address of an IP camera: the service reads it itself, the page sends no video
-    this.net = false;                  // running on an IP camera: boxes only, no picture
-    this.camW = W; this.camH = H;      // frame size the boxes are in (an IP camera reports its own)
-    this.camInfo = null;               // last camera event of an IP camera
+    this.src = null;                   // a file the service reads itself: {clip} or {upload, name}; the page sends no video
+    this.uploading = false;            // a file is being sent to the service
+    this.upl = null;                   // that upload (XMLHttpRequest)
+    this.net = false;                  // the service reads the source (IP camera, clip, uploaded file): the page sends no video
+    this.camW = W; this.camH = H;      // frame size the boxes are in (the service reports its own for a source it reads)
+    this.camInfo = null;               // last camera event of a source the service reads
     this.fixed = false;                // a camera of the service's own list (the page did not choose it)
-    this.vdec = null;                  // decoder of an IP camera's video
+    this.vtold = false;                // the user was told that the service has no drawn video for this camera
+    this.vwant = false;                // the service was asked for this camera's video
+    this.vdrawn = false;               // the video being decoded has its boxes drawn in
+    this.dlast = -1e9;                 // when the decoder last gave a frame with boxes drawn in
+    this.vwt = 0; this.vwn = 0;        // start and frame count of the window over which the frame rate of drawn video is measured
+    this.vdec = null;                  // decoder of the service's video
     this.vcodec = '';
     this.vstarted = false;             // the decoder has had its first key frame
     this.vchunks = [];                 // frames of an IP camera's video waiting for the decoder (a few are decoded ahead)
@@ -262,7 +280,11 @@ class Panel {
     $('#cams').appendChild(el);
 
     this.sel.onchange = () => this.pickSource(this.sel.value);
-    this.file.onchange = () => { if (this.file.files[0]) this.openUrl(URL.createObjectURL(this.file.files[0])); };
+    this.file.onchange = () => {
+      const f = this.file.files[0];
+      if (!f) return;
+      if (serverFiles() && config.uploads) this.uploadFile(f); else this.openUrl(URL.createObjectURL(f));
+    };
     $('.draw', el).onclick = () => this.toggleDraw();
     this.canvas.addEventListener('click', (e) => this.onClick(e));
     this.canvas.addEventListener('dblclick', (e) => { e.preventDefault(); this.finishZone(); });
@@ -284,16 +306,21 @@ class Panel {
     const add = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; this.sel.appendChild(o); };
     add('', 'No source');
     devices.forEach((d, k) => add('cam:' + d.deviceId, d.label || 'Camera ' + (k + 1)));
-    add('file', 'Video file from this Mac…');
+    add('file', 'Video file from this computer…');
     clips.forEach((c) => add('clip:' + c, 'Test clip: ' + c));
+    if (this.src && this.src.clip && !clips.includes(this.src.clip)) add('clip:' + this.src.clip, 'Test clip: ' + this.src.clip);
+    if (this.src && this.src.upload) add('upload:set', 'Video file: ' + this.src.name + ' (on the service)');
     if (this.rtsp) add('rtsp:set', 'IP camera: ' + this.rtsp.replace(/^(rtsps?:\/\/)[^/@]*@/, '$1'));
     add('rtsp', 'IP camera (RTSP address)…');
     if (this.rtsp) this.sel.value = 'rtsp:set';
+    else if (this.src) this.sel.value = this.src.clip ? 'clip:' + this.src.clip : 'upload:set';
     else if ([...this.sel.options].some((o) => o.value === cur)) this.sel.value = cur;
   }
-  hasSource() { return !!this.rtsp || !!this.stream || (!!this.video.src && !this.video.paused); }
+  hasSource() { return !!this.rtsp || !!this.src || !!this.stream || (!!this.video.src && !this.video.paused); }
   async stopSource() {
-    this.rtsp = null;
+    this.rtsp = null; this.src = null;
+    if (this.upl) { const u = this.upl; this.upl = null; u.abort(); }
+    this.uploading = false;
     this.sourceGen++;
     if (this.reader) { try { await this.reader.cancel(); } catch (e) {} this.reader = null; }
     if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
@@ -305,7 +332,7 @@ class Panel {
   }
   async pickSource(v) {
     if (state !== 'idle') { toast('Stop the pipeline before changing the source'); this.fillSources(); return; }
-    if (v === 'rtsp:set') return;                             // the IP camera already chosen
+    if (v === 'rtsp:set' || v === 'upload:set') return;       // the IP camera or uploaded file already chosen
     await this.stopSource();
     $('.empty', this.el).hidden = !!v;
     if (!v) { this.fillSources(); return; }
@@ -321,14 +348,21 @@ class Panel {
     this.fillSources();
     this.sel.value = v;
     if (v === 'file') { this.file.value = ''; this.file.click(); return; }
-    if (v.startsWith('clip:')) return this.openUrl('/clip/' + v.slice(5));
+    if (v.startsWith('clip:')) {
+      if (serverFiles()) {             // the service reads the clip itself; nothing is downloaded here
+        this.src = { clip: v.slice(5) };
+        this.fillSources();
+        return;
+      }
+      return this.openUrl('/clip/' + v.slice(5));
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { deviceId: { exact: v.slice(4) }, width: { ideal: W }, height: { ideal: H }, frameRate: { ideal: FPS } }, audio: false });
       this.stream = stream;
       this.video.srcObject = stream;
       await this.video.play();
-      this.pump(stream.getVideoTracks()[0]);
+      this.readFrames(stream.getVideoTracks()[0]);
     } catch (e) {
       toast('Could not open that camera: ' + e.message);
       this.sel.value = '';
@@ -342,11 +376,51 @@ class Panel {
     // take frames from the decoded video track when possible: it keeps its pace when the page is not in front
     let track = null;
     try { track = this.video.captureStream ? this.video.captureStream().getVideoTracks()[0] || null : null; } catch (e) {}
-    this.pump(track);
+    this.readFrames(track);
+  }
+  // A file from this computer goes to the service, which plays it in a loop and reports it like an IP camera.
+  uploadFile(f) {
+    const max = +config.upload_max_mb || 0;
+    const fail = (msg) => {
+      toast(msg, 7000);
+      this.uploading = false; this.upl = null;
+      this.sel.value = '';
+      this.fillSources();
+      $('.empty', this.el).hidden = false;
+    };
+    if (max && f.size > max * 1048576) { fail(`That file is ${Math.ceil(f.size / 1048576)} MB. The service takes files up to ${max} MB.`); return; }
+    const gen = this.sourceGen;
+    const xhr = new XMLHttpRequest();
+    this.upl = xhr; this.uploading = true;
+    let lastPct = -1;
+    xhr.open('POST', '/upload');
+    xhr.setRequestHeader('X-FP-Upload', '1');
+    xhr.setRequestHeader('X-FP-Name', f.name.replace(/[^\x20-\x7e]/g, '_'));
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = Math.floor(100 * e.loaded / e.total);
+      if (pct !== lastPct) { lastPct = pct; toast(`Sending ${f.name} to the service: ${pct}%`, 2500); }
+    };
+    xhr.onerror = () => { if (gen === this.sourceGen) fail(max ? `Could not send the file. It may be too large: the service takes files up to ${max} MB.` : 'Could not send the file: the service did not answer.'); };
+    xhr.onabort = () => { this.uploading = false; };
+    xhr.onload = () => {
+      if (gen !== this.sourceGen) return;                     // another source was picked meanwhile
+      let j = null;
+      try { j = JSON.parse(xhr.responseText); } catch (e) {}
+      if (xhr.status === 200 && j && j.upload) {
+        this.uploading = false; this.upl = null;
+        this.src = { upload: j.upload, name: f.name };
+        this.fillSources();
+        $('.empty', this.el).hidden = true;
+        toast(`${f.name} is on the service. Start the pipeline to play it.`);
+      } else fail((j && (j.message || j.error)) || `The service refused the file (status ${xhr.status}).`);
+    };
+    xhr.send(f);
+    toast(`Sending ${f.name} to the service…`, 2500);
   }
   // Frames come straight from the camera track where the browser allows it (keeps running in a background tab);
   // otherwise from the playing <video>.
-  async pump(track) {
+  async readFrames(track) {
     const gen = this.sourceGen;
     if (track && 'MediaStreamTrackProcessor' in window) {
       const reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 2 }).readable.getReader();
@@ -398,7 +472,7 @@ class Panel {
     this.frames.forEach((f) => f.bmp.close());
     this.frames = []; this.results.clear();
     this.shown = null;
-    if (this.rtsp) {                   // an IP camera: nothing to encode or send; results and the camera's video come back
+    if (this.rtsp || this.src) {       // the service reads the source: nothing to encode or send; results and its video come back
       this.net = true; this.camInfo = null;
       this.sending = true;
       this.sendZones();
@@ -431,6 +505,7 @@ class Panel {
     this.enc.configure(cfg);
     this.sending = true;
     this.sendZones();
+    this.askVideo();                   // "drawn" service: the picture comes back with the boxes in it; own frames are kept until it does
   }
   endSending() {
     this.sending = false;
@@ -442,6 +517,7 @@ class Panel {
     this.shown = null;
     this.closeDecoder();
     this.vfail = false; this.verr = 0;
+    this.vwant = false; this.vtold = false; this.vdrawn = false; this.dlast = -1e9;
     if (this.net) { this.net = false; this.camW = W; this.camH = H; this.stage.style.aspectRatio = ''; this.resize(); }
   }
   // an IP camera connected, dropped, or was refused: its boxes are in the camera's own frame size
@@ -455,23 +531,28 @@ class Panel {
       if (this.shown && this.shown.bmp) this.shown.bmp.close();
       this.shown = null;
       this.closeDecoder();             // the stream starts again at a key frame when the camera is back
+      this.dlast = -1e9;
     }
   }
 
-  // ---------- an IP camera's video: about a second per message, decoded here and shown with each frame's own boxes
+  // ---------- the service's video, decoded here. "raw" (IP cameras only): about a second per message, shown with each
+  // frame's own boxes drawn by this page. "drawn" (every kind of source): the boxes are already in the picture.
   askVideo() {
-    if (!('VideoDecoder' in window)) return;                  // boxes only
-    if (ws && ws.readyState === 1 && this.pipe >= 0) ws.send(JSON.stringify({ op: 'video', cam: this.pipe, on: true }));
+    if (!('VideoDecoder' in window)) return;                  // no picture from the service: boxes only
+    if (!this.net && !drawn()) return;                        // a "raw" service has video for sources it reads only
+    if (ws && ws.readyState === 1 && this.pipe >= 0) { this.vwant = true; ws.send(JSON.stringify({ op: 'video', cam: this.pipe, on: true })); }
   }
+  // the frame on screen came from a drawn piece and drawn pieces are still coming: show the picture only
+  drawnLive() { return this.vdrawn && !this.vfail && performance.now() - this.dlast < 2000; }
   closeDecoder() {
     if (this.vdec) { try { this.vdec.close(); } catch (e) {} }
     this.vdec = null; this.vcodec = ''; this.vstarted = false;
     this.vq.forEach((f) => f.close());
     this.vq = []; this.vchunks = [];
-    this.vlast = -1e9; this.vt0 = 0;
+    this.vlast = -1e9; this.vt0 = 0; this.vwt = 0; this.vwn = 0;
   }
   // hand the decoder a few frames at a time: decoded frames are large, and some decoders stop when many are held
-  pump() {
+  feed() {
     const d = this.vdec;
     while (d && d.state === 'configured' && this.vchunks.length && this.vq.length + d.decodeQueueSize < 8) {
       try { d.decode(this.vchunks.shift()); } catch (e) { this.vstarted = false; this.vchunks = []; }
@@ -481,9 +562,10 @@ class Panel {
     this.closeDecoder();
     const dec = new VideoDecoder({
       output: (f) => {
-        if (this.vdec !== dec) { f.close(); return; }
+        if (this.vdec !== dec || (!this.net && !this.vdrawn)) { f.close(); return; }   // own frames are better than a picture without the boxes
         this.vq.push(f);
         this.vlast = performance.now();
+        if (this.vdrawn) this.dlast = this.vlast;
         this.verr = 0;
       },
       error: (e) => {
@@ -501,12 +583,24 @@ class Panel {
   // one message: "FPV1", camera, codec, frame count, width, height, frames per second x 1000, arrival time; then per
   // frame its number, byte count and key flag; then the frames (the layout is in docs/api.md)
   onVideo(buf) {
-    if (this.vfail || !this.net) return;
+    if (this.vfail || !(this.net || this.vwant)) return;
     const dv = new DataView(buf);
-    const codec = dv.getUint8(5), n = dv.getUint16(6, true), fps = dv.getUint32(12, true) / 1000, t0 = dv.getFloat64(16, true);
-    const dt = t0 - this.vt0;
-    if (this.vt0 > 0 && dt > 0.2 && dt < 3 && this.vn) this.vfps += (Math.min(120, Math.max(1, this.vn / dt)) - this.vfps) * 0.3;
-    else if (fps >= 1 && !this.vt0) this.vfps = fps;
+    const cb = dv.getUint8(5), codec = cb & 0x7f, isDrawn = (cb & 0x80) !== 0;     // bit 0x80: the boxes are in the picture
+    const n = dv.getUint16(6, true), fps = dv.getUint32(12, true) / 1000, t0 = dv.getFloat64(16, true);
+    if (isDrawn !== this.vdrawn) { this.closeDecoder(); this.vdrawn = isDrawn; this.dlast = -1e9; }   // frames of the two kinds are not mixed
+    if (this.vdrawn) {
+      // pieces of about 0.2 s: the rate is measured over a second of them, not between two pieces
+      if (!this.vwt) { this.vwt = t0; this.vwn = 0; if (fps >= 1) this.vfps = fps; }
+      else {
+        this.vwn += n;
+        const w = t0 - this.vwt;
+        if (w >= 1) { this.vfps += (Math.min(120, Math.max(1, this.vwn / w)) - this.vfps) * 0.3; this.vwt = t0; this.vwn = 0; }
+      }
+    } else {
+      const dt = t0 - this.vt0;
+      if (this.vt0 > 0 && dt > 0.2 && dt < 3 && this.vn) this.vfps += (Math.min(120, Math.max(1, this.vn / dt)) - this.vfps) * 0.3;
+      else if (fps >= 1 && !this.vt0) this.vfps = fps;
+    }
     this.vt0 = t0; this.vn = n;
     let off = 24 + 16 * n;
     for (let i = 0; i < n && off <= buf.byteLength; i++) {
@@ -525,18 +619,19 @@ class Panel {
       this.vchunks.push(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data: au }));
     }
     // far behind (the tab was hidden, or the computer is slow): carry on from the newest key frame that is waiting
-    if (this.vchunks.length > this.vfps * 3) {
+    if (this.vchunks.length > this.vfps * (this.vdrawn ? 1.5 : 3)) {
       let k = this.vchunks.length - 1;
       while (k > 0 && this.vchunks[k].type !== 'key') k--;
       if (k > 0) { this.vchunks.splice(0, k); this.vq.forEach((f) => f.close()); this.vq = []; }
       else if (this.vchunks.length > this.vfps * 20) { this.vchunks = []; this.vstarted = false; }
     }
-    this.pump();
+    this.feed();
   }
   // a camera the service reads from its own list: nothing to pick here, the page attaches to it
   watch(k, cam, zones) {
-    this.fixed = true; this.rtsp = null;
+    this.fixed = true; this.rtsp = null; this.src = null;
     this.pipe = k; this.net = true; this.sending = true;
+    this.vwant = false; this.vtold = false; this.vdrawn = false; this.dlast = -1e9;
     // also after the service started the pipeline again: frame numbers begin anew, so nothing old may be kept
     this.seq = 0; this.maxRes = -1; this.vseq = -1; this.results.clear();
     this.closeDecoder();
@@ -561,27 +656,24 @@ class Panel {
 
   // ---------- results from the pipeline: one message per frame, matched to the kept frame by its number
   onResult(m) {
-    if (this.net) {
-      this.resN++;
-      if (m.det) this.gpuMs += (m.ms - this.gpuMs) * 0.1;
-      // kept until the frame with this number has come through the video decoder (about a second later)
-      this.results.set(m.seq, m.b);
-      if (m.seq > this.maxRes) this.maxRes = m.seq;
+    this.resN++;
+    if (m.det) this.gpuMs += (m.ms - this.gpuMs) * 0.1;
+    this.results.set(m.seq, m.b);
+    if (m.seq > this.maxRes) this.maxRes = m.seq;
+    if (this.net || this.drawnLive()) {
+      // kept until the frame with this number has come through the video decoder (about a second later, or
+      // about 0.3 s for drawn video); it is where a click on a face and the people list get their boxes
       if (this.results.size > 900) { let drop = this.results.size - 600; for (const q of this.results.keys()) { if (drop-- <= 0) break; this.results.delete(q); } }
-      if (!this.vq.length && performance.now() - this.vlast > 3000) {       // no picture (yet): show the newest boxes at once
+      if (this.net && !this.vq.length && performance.now() - this.vlast > 3000) {       // no picture (yet): show the newest boxes at once
         if (this.shown && this.shown.bmp) this.shown.bmp.close();
-        this.shown = { bmp: null, boxes: m.b };
+        this.shown = { bmp: null, boxes: m.b, drawn: false };
       }
       return;
     }
-    this.results.set(m.seq, m.b);
-    if (m.seq > this.maxRes) this.maxRes = m.seq;
     if (this.results.size > 240) {                            // results whose frame is long gone
       const first = this.frames.length ? this.frames[0].seq : this.maxRes;
       for (const q of this.results.keys()) if (q < first) this.results.delete(q);
     }
-    this.resN++;
-    if (m.det) this.gpuMs += (m.ms - this.gpuMs) * 0.1;
     const f = this.frames.find((x) => x.seq === m.seq);
     if (f) {
       this.lat.push(performance.now() - f.t);
@@ -705,7 +797,12 @@ class Panel {
     this.dpr = dpr;
   }
   render(now) {
-    if (this.sending) {
+    const live = this.drawnLive();
+    if (this.sending && !this.net && live) {
+      // the service's picture, boxes in it, is flowing: the frames kept here are not needed
+      for (const f of this.frames) f.bmp.close();
+      this.frames = [];
+    } else if (this.sending && !this.net) {
       // newest kept frame that is old enough (steady delay) and has its boxes; frames whose result never came are skipped
       const target = now - this.delay;
       let pick = -1;
@@ -719,44 +816,50 @@ class Panel {
         const f = this.frames[pick];
         const old = this.frames.splice(0, pick + 1);
         for (const o of old) if (o !== f) { o.bmp.close(); this.results.delete(o.seq); }
-        if (this.shown) this.shown.bmp.close();
-        this.shown = { bmp: f.bmp, boxes: this.results.get(f.seq) || [] };
+        if (this.shown && this.shown.bmp) this.shown.bmp.close();
+        this.shown = { bmp: f.bmp, boxes: this.results.get(f.seq) || [], drawn: false };
         this.results.delete(f.seq);
       }
     }
-    if (this.net && this.vq.length) {
-      // IP camera video: the decoded frames are played at the camera's pace, each with the boxes of its own number
-      if (now - this.vnext > 400) this.vnext = now + 250;         // the first frame, or play-out ran dry: gather a little first
+    if ((this.net || this.vwant) && this.vq.length) {
+      // the service's video: the decoded frames are played at the camera's pace, each with the boxes of its own number
+      // (drawn video: they are in the picture already, and the list of boxes is kept for clicks and the people list)
+      if (now - this.vnext > 400) this.vnext = now + (this.vdrawn ? 150 : 250);    // the first frame, or play-out ran dry: gather a little first
       if (now >= this.vnext) {
         const f = this.vq.shift();
         const wait = (this.vchunks.length + this.vq.length) / this.vfps;      // seconds of video in hand
-        this.vnext += 1000 / this.vfps / (wait > 2.5 ? 1.5 : wait > 1.6 ? 1.1 : 1);  // a little faster when too much is waiting
+        const rate = this.vdrawn ? 1 + Math.min(0.5, Math.max(0, (wait - 0.25) * 1.5))    // drawn: hold about 0.25 s of video, catch up fast above that
+          : (wait > 2.5 ? 1.5 : wait > 1.6 ? 1.1 : 1);                         // a little faster when too much is waiting
+        this.vnext += 1000 / this.vfps / rate;
         const boxes = f.timestamp >= 0 ? this.results.get(f.timestamp) : null;
         if (f.timestamp >= 0) { this.vseq = f.timestamp; this.results.delete(f.timestamp); }
         const before = this.shown;
-        this.shown = { bmp: f, boxes: boxes || (before ? before.boxes : []) };
+        this.shown = { bmp: f, boxes: boxes || (before ? before.boxes : []), drawn: this.vdrawn };
         if (before && before.bmp) before.bmp.close();
       }
     }
-    if (this.net) this.pump();
+    if (this.net || this.vwant) this.feed();
     const c = this.ctx, cw = this.canvas.width, ch = this.canvas.height, k = cw / this.camW, dpr = this.dpr;
     const img = this.sending ? (this.shown && this.shown.bmp) : this.preview;
+    // the picture has boxes, names and zone outlines in it: paint nothing over it but the zone being drawn
+    const inPicture = !!(img && this.shown && this.shown.drawn && this.sending && this.drawnLive());
     c.fillStyle = '#000';
     c.fillRect(0, 0, cw, ch);
     if (img) c.drawImage(img, 0, 0, cw, ch);
     c.lineJoin = 'round';
     c.font = `600 ${12 * dpr}px -apple-system, "Segoe UI", sans-serif`;
     c.textBaseline = 'top';
-    if ((this.net && !img) || (this.rtsp && !this.sending)) {
+    if ((this.net && !img) || ((this.rtsp || this.src) && !this.sending)) {
       c.fillStyle = '#b8b8b2';
       const st = this.camInfo ? this.camInfo.state : (this.sending ? 'connecting' : '');
-      c.fillText(!this.sending ? 'IP camera chosen. Start the pipeline to connect.'
-        : st === 'online' ? (this.vfail || !('VideoDecoder' in window) ? 'IP camera: this browser cannot play its video, so only the boxes are shown.'
-          : 'IP camera online: boxes now, the picture follows at its next key frame.')
-        : 'IP camera ' + st + (this.camInfo && this.camInfo.detail ? ': ' + this.camInfo.detail : '…'), 10 * dpr, ch - 22 * dpr);
+      const kind = this.src ? (this.src.clip ? 'Test clip' : 'Video file') : 'IP camera';
+      c.fillText(!this.sending ? kind + ' chosen. Start the pipeline to ' + (this.rtsp ? 'connect.' : 'play it.')
+        : st === 'online' ? (this.vfail || !('VideoDecoder' in window) ? kind + ': this browser cannot play its video, so only the boxes are shown.'
+          : kind + ' online: boxes now, the picture follows at its next key frame.')
+        : kind + ' ' + st + (this.camInfo && this.camInfo.detail ? ': ' + this.camInfo.detail : '…'), 10 * dpr, ch - 22 * dpr);
     }
     // zones, in drawing order (later ones lie on top, as in the pipeline)
-    for (const z of this.zones) {
+    for (const z of inPicture ? [] : this.zones) {
       c.beginPath();
       z.pts.forEach((p, n) => (n ? c.lineTo(p[0] * cw, p[1] * ch) : c.moveTo(p[0] * cw, p[1] * ch)));
       c.closePath();
@@ -786,6 +889,7 @@ class Panel {
     for (const b of boxes) {
       const z = this.zoneOf(b[7]);
       if (z) counts.set(z.id, (counts.get(z.id) || 0) + 1);
+      if (inPicture) continue;
       const col = z ? z.color : '#ffffff';
       c.strokeStyle = col;
       c.lineWidth = 2 * dpr;
@@ -828,13 +932,16 @@ class Panel {
     this.fpsSent = this.sentN; this.fpsRes = this.resN;
     this.sentN = 0; this.resN = 0;
     const ci = this.camInfo;
+    const behind = performance.now() - this.vlast < 3000 && this.vseq >= 0 ? ` · picture ${Math.max(0, (this.maxRes - this.vseq) / this.vfps).toFixed(1)} s behind` : ' · no picture';
     $('.stats', this.el).textContent = this.net
-      ? (ci && ci.state === 'online' ? `online ${ci.w}×${ci.h}, ${ci.fps} fps, ${ci.codec}` : (ci ? ci.state : 'connecting'))
+      ? (ci && ci.state === 'online' ? `online ${ci.w}×${ci.h}, ${ci.fps} fps${ci.codec ? ', ' + ci.codec : ''}` : (ci ? ci.state : 'connecting'))
         + ` · results ${this.fpsRes} fps`
-        + (performance.now() - this.vlast < 3000 && this.vseq >= 0 ? ` · picture ${Math.max(0, (this.maxRes - this.vseq) / this.vfps).toFixed(1)} s behind` : ' · no picture')
+        + behind
         + ` · GPU ${Math.round(this.gpuMs)} ms`
       : this.sending
-      ? `sent ${this.fpsSent} fps · results ${this.fpsRes} fps · shown ${Math.round(this.delay)} ms behind · GPU ${Math.round(this.gpuMs)} ms`
+      ? `sent ${this.fpsSent} fps · results ${this.fpsRes} fps · `
+        + (this.drawnLive() ? `picture from the service${behind}` : `shown ${Math.round(this.delay)} ms behind`)
+        + ` · GPU ${Math.round(this.gpuMs)} ms`
       : '';
   }
 }
@@ -878,7 +985,14 @@ function connect() {
     else if (m.event === 'session') onSession(m);
     else if (m.event === 'zones_set') { const p = panels.find((q) => q.pipe === m.cam); if (p && !p.drawing) p.setZones(m.zones || []); }
     else if (m.event === 'name') { if (m.name) names.set(+m.label, m.name); else names.delete(+m.label); }
-    else if (m.event === 'video' && m.state === 'rejected') { /* a camera without video: its boxes are shown */ }
+    else if (m.event === 'video') {
+      // refused or off: the boxes are shown by this page (over its own frames for a webcam)
+      const p = panels.find((q) => q.pipe === m.cam);
+      if (p && (m.state === 'rejected' || m.state === 'off')) {
+        if (!p.net) p.vwant = false;
+        if (drawn() && !p.vtold) { p.vtold = true; toast('Camera ' + (p.i + 1) + ': the service has no picture with boxes for it' + (m.detail ? ' (' + m.detail + ')' : '') + '. This page draws the boxes itself.', 7000); }
+      }
+    }
     else if (m.event === 'camera') {
       const p = panels.find((q) => q.pipe === m.cam);
       if (p) p.onCamera(m);
@@ -958,9 +1072,12 @@ async function start() {
   if (standing) return;
   if (state !== 'idle') { stop(); return; }
   if (!ws || ws.readyState !== 1) { toast('Not connected to the laptop yet'); return; }
+  await configReady;                   // what the service can do is known before the sources are sent
+  if (state !== 'idle') return;
+  if (panels.some((p) => p.uploading)) { toast('Wait until the file has been sent to the service'); return; }
   active = panels.filter((p) => p.hasSource());
   if (!active.length) { toast('Pick a camera first'); return; }
-  if (active.some((p) => !p.rtsp) && !('VideoEncoder' in window)) { toast('This browser has no video encoder (WebCodecs). Use Chrome.', 8000); return; }
+  if (active.some((p) => !p.rtsp && !p.src) && !('VideoEncoder' in window)) { toast('This browser has no video encoder (WebCodecs). Use Chrome.', 8000); return; }
   names.clear(); nextLabel = 0;
   state = 'starting';
   setStatus('Starting GPU pipeline…', 'warn');
@@ -969,8 +1086,8 @@ async function start() {
   const zs = $('#zoom').value;
   const zoom = zs === 'auto' ? (active.some((p) => p.sel.value.startsWith('cam:')) ? 0.5 : 1) : +zs;
   $('#zoom').disabled = true;
-  // one entry per camera: an IP camera's address, or null for video this page sends
-  ws.send(JSON.stringify({ op: 'start', sources: active.map((p) => p.rtsp || null), zoom }));
+  // one entry per camera: an IP camera's address, a clip or uploaded file the service reads itself, or null for video this page sends
+  ws.send(JSON.stringify({ op: 'start', sources: active.map((p) => p.rtsp || (p.src ? (p.src.clip ? { clip: p.src.clip } : { upload: p.src.upload }) : null)), zoom }));
 }
 async function onReady(m) {
   if (state !== 'starting') return;
