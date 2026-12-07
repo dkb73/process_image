@@ -17,7 +17,7 @@ find_path(TRT_INCLUDE NvInfer.h PATHS /usr/include/x86_64-linux-gnu /usr/include
 find_library(TRT_LIB nvinfer PATHS /usr/lib/x86_64-linux-gnu REQUIRED)
 
 add_executable(fastpipe
-  src/main.cpp src/pipeline.cpp src/decoder.cpp src/trt_engine.cpp src/kernels.cu src/gputrack.cu)
+  src/main.cpp src/pipeline.cpp src/decoder.cpp src/annotate.cpp src/trt_engine.cpp src/kernels.cu src/gputrack.cu)
 target_include_directories(fastpipe PRIVATE ${TRT_INCLUDE} src)
 # -lineinfo: Nsight Compute maps samples back to source lines
 target_compile_options(fastpipe PRIVATE

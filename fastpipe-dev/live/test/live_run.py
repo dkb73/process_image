@@ -2,12 +2,13 @@
 """(WSL) run fastpipe --live directly (no bridge) on a mix of pushed and network cameras, and report what came back.
 
 usage: live_run.py [--bin B] [--engines E] [--secs T] [--zones] [--brief] [--out results.json]
-                   [--video] [--video-out PREFIX] SRC [SRC ...]
+                   [--video | --video-drawn] [--video-out PREFIX] SRC [SRC ...]
        live_run.py --compare a.json b.json [CAM_A CAM_B]
 
 One SRC per camera slot:
   file.h264            a raw H.264 file pushed through the camera's pipe at 30 frames per second, in a loop
   rtsp://...           a network camera, attached as soon as the pipeline is ready
+  file:/path/clip.mp4  a video file the pipeline reads itself, at the file's frame rate, in a loop
   @5:rtsp://...        the same, attached 5 s after the pipeline is ready
   none                 an empty slot
 Add ~12 to a network camera to detach it 12 s after the pipeline is ready (rtsp://...~12).
@@ -16,6 +17,9 @@ Add ~12 to a network camera to detach it 12 s after the pipeline is ready (rtsp:
 --brief   prints one line for all cameras instead of one line per camera
 --video   turns on the video relay of every network camera and checks the one-second pieces it writes: their
           format, their rhythm, and that every frame in them carries the number of a result
+--video-drawn  asks every camera, pushed ones too, for its video with the boxes drawn in the picture (V <cam> 2)
+          instead, and checks those pieces the same way; it also prints how late the video is
+--video-cams K  only the first K cameras are asked for their video (default: all)
 --video-out PREFIX  also writes each camera's pieces back to back to PREFIX.cam<N>.h264 / .h265 and counts the frames
           FFmpeg decodes from it
 --out     writes every result as {camera: {frame number: [[x1,y1,x2,y2,track,zone], ...]}} for --compare
@@ -71,8 +75,9 @@ def main(argv):
     if argv and argv[0] == "--compare":
         return compare(argv[1], argv[2], *(argv[3:5] if len(argv) >= 5 else ("0", "0")))
     binp, engines, secs, zones, out, srcs = "/root/fastpipe/build/fastpipe", "/root/fastpipe/engines", 10.0, False, None, []
-    brief = video = False
+    brief = video = drawn = False
     video_out = None
+    video_cams = 1 << 30
     it = iter(argv)
     for a in it:
         if a == "--bin":
@@ -87,6 +92,10 @@ def main(argv):
             brief = True
         elif a == "--video":
             video = True
+        elif a == "--video-drawn":
+            video = drawn = True
+        elif a == "--video-cams":
+            video_cams = int(next(it))
         elif a == "--video-out":
             video, video_out = True, next(it)
         elif a == "--out":
@@ -116,7 +125,8 @@ def main(argv):
     t_res = [[] for _ in range(n)]            # arrival time of every result line
     events, errs = [], []
     vid = [{"pieces": 0, "key_pieces": 0, "frames": 0, "numbered": [], "bytes": 0, "t": [], "bad": [], "codec": 0,
-            "size": None, "started": False, "written": 0, "biggest": 0} for _ in range(n)]
+            "size": None, "started": False, "written": 0, "biggest": 0, "late": [], "drawn": 0} for _ in range(n)]
+    mode = 2 if drawn else 1
 
     def piece(m):
         v = vid[m["cam"]]
@@ -134,6 +144,9 @@ def main(argv):
         v["bytes"] += len(d)
         v["biggest"] = max(v["biggest"], cnt)
         v["t"].append(time.time())
+        v["late"].append(time.time() - struct.unpack_from("<d", d, 16)[0])      # since the piece's first frame arrived
+        v["drawn"] += codec >> 7
+        codec &= 0x7F                       # bit 0x80: the boxes are drawn in the picture
         v["codec"], v["size"] = codec, (w, h, fps1000 / 1000)
         off = 24 + 16 * cnt
         for seq, size, key in ent:
@@ -154,7 +167,7 @@ def main(argv):
     def rd_err():
         for raw in proc.stderr:
             line = raw.decode("utf-8", "replace").rstrip()
-            if "[live]" in line or "rror" in line:
+            if "[live]" in line or "[video]" in line or "rror" in line:
                 errs.append(line)
 
     def rd_out():
@@ -179,6 +192,8 @@ def main(argv):
                         size[m["cam"]] = (m["w"], m["h"])
                 elif m["event"] == "video":
                     piece(m)
+                elif m["event"] == "video_failed":      # the pipeline gave up on a camera's drawn video
+                    errs.append(line)
 
     threading.Thread(target=rd_err, daemon=True).start()
     threading.Thread(target=rd_out, daemon=True).start()
@@ -219,8 +234,10 @@ def main(argv):
             control(f"Z {i} 2 1 4 0 0 0.5 0 0.5 1 0 1 2 4 0.5 0 1 0 1 1 0.5 1")
         if s == "none":
             continue
-        if "rtsp://" in s or "rtsps://" in s:
+        if "rtsp://" in s or "rtsps://" in s or s.startswith("file:"):
             delay, off = 0.0, None
+            if s.startswith("file:"):
+                s = s[5:]               # the pipeline takes a path with no "://" as a video file
             if s.startswith("@"):
                 d, s = s[1:].split(":", 1)
                 delay = float(d)
@@ -228,16 +245,18 @@ def main(argv):
                 s, o = s.rsplit("~", 1)
                 off = float(o)
             threading.Thread(target=later, args=(delay, f"C {i} {s}"), daemon=True).start()
-            if video:
+            if video and i < video_cams:
                 if video_out:
                     for ext in ("h264", "h265"):
                         if os.path.exists(f"{video_out}.cam{i}.{ext}"):
                             os.unlink(f"{video_out}.cam{i}.{ext}")
-                threading.Thread(target=later, args=(delay, f"V {i} 1"), daemon=True).start()
+                threading.Thread(target=later, args=(delay, f"V {i} {mode}"), daemon=True).start()
             if off is not None:
                 threading.Thread(target=later, args=(off, f"C {i} -"), daemon=True).start()
         else:
             threading.Thread(target=push, args=(i, s), daemon=True).start()
+            if drawn and i < video_cams:
+                threading.Thread(target=later, args=(0.0, f"V {i} 2"), daemon=True).start()
     time.sleep(secs)
     stop.set()
     t_q = time.time()
@@ -277,7 +296,7 @@ def main(argv):
     for i in range(n if video else 0):
         v = vid[i]
         if not v["pieces"]:
-            if "rtsp" in srcs[i]:
+            if ("rtsp" in srcs[i] or drawn) and i < video_cams:
                 print(f"  cam {i} video: no pieces")
             continue
         num = [q for q in v["numbered"] if q is not None]
@@ -287,7 +306,12 @@ def main(argv):
                 f"{pct(gaps, 0.5):.2f} s apart (longest {max(gaps, default=0):.2f} s), "
                 f"{len(num)} frames carry a number, {sum(1 for q in num if q in res[i])} of those have a result, "
                 f"{sum(1 for a, b in zip(num, num[1:]) if b <= a)} out of order, header says {v['size'][0]}x{v['size'][1]} "
-                f"{v['size'][2]:g} fps codec {v['codec']}, bad pieces {len(v['bad'])}")
+                f"{v['size'][2]:g} fps codec {v['codec']}, bad pieces {len(v['bad'])}, "
+                f"{v['drawn']} pieces say the boxes are drawn, first frame of a piece {pct(v['late'], 0.5) * 1000:.0f} ms old "
+                f"when the piece is read (95%: {pct(v['late'], 0.95) * 1000:.0f} ms)")
+        if num and t_res[i]:        # how late the video started, and how many frames are missing inside it
+            line += (f"; first piece {v['t'][0] - t_res[i][0]:.1f} s after the first result, it starts at frame {num[0]}, "
+                     f"{max(num) - min(num) + 1 - len(set(num))} frame numbers missing inside the video")
         if video_out and v["written"]:
             path = f"{video_out}.cam{i}.{'h264' if v['codec'] == 1 else 'h265'}"
             try:

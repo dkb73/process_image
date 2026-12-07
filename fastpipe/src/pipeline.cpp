@@ -414,6 +414,13 @@ void Pipeline::live_tail(DetCtx* c) {
     c->enroll_label = e.label;
 }
 
+// Text that goes between the quotes of a JSON string: quotes, backslashes and control characters become blanks.
+static std::string json_text(const std::string& s) {
+    std::string o;
+    for (char ch : s) o += (ch == '"' || ch == '\\' || (unsigned char)ch < 0x20) ? ' ' : ch;
+    return o;
+}
+
 static void put_line(const std::string& s) {
     std::fwrite(s.data(), 1, s.size(), stdout);
     std::fflush(stdout);
@@ -479,8 +486,18 @@ void Pipeline::emit_live(DetCtx* c, double now) {
     for (int k = 0; k < c->n; ++k) {
         const Item& it = c->items[k];
         const int rows = std::min(std::max(it.gap, 1), LIVE_ROWS);
+        const std::shared_ptr<Annotator> ann = it.cam->ann_on ? annotator(it.cam) : nullptr;
         for (int r = rows - 1; r >= 0; --r) {
             const LiveBox* row = c->live_h + ((size_t)k * LIVE_ROWS + r) * TRK;
+            if (ann) {                  // the same boxes, for the frame they belong to, into the video
+                std::vector<AnnBox> v;
+                for (int s = 0; s < TRK; ++s) {
+                    const LiveBox& b = row[s];
+                    if (b.id) v.push_back(AnnBox{b.box.x, b.box.y, b.box.z, b.box.w, (unsigned)b.id >> 12, (b.id >> 11) & 1,
+                                                 (b.id & 0x7ff) - 1, b.zone});
+                }
+                ann->push_boxes(it.fid - r, std::move(v));
+            }
             const double t_cap = it.t_cap - r * it.cam->src.period;
             std::snprintf(buf, sizeof(buf), "{\"cam\":%d,\"seq\":%lld,\"ms\":%.1f,\"det\":%d,\"b\":[", it.cam->src.id,
                           (long long)(it.fid - r), (now - t_cap) * 1000.0, r == 0 ? 1 : 0);
@@ -528,7 +545,71 @@ void Pipeline::set_zones(int cam, const std::vector<std::pair<int, std::vector<f
     std::lock_guard<std::mutex> g(zones_m_);
     if (!cams_[cam]->zone_mask) return;
     cams_[cam]->zone_def = zones;
+    cams_[cam]->zone_names.clear();     // names follow on their own lines (ZN)
     draw_zones(cams_[cam].get());
+    give_zones(cams_[cam].get());
+}
+
+std::shared_ptr<Annotator> Pipeline::annotator(Cam* c) {
+    std::lock_guard<std::mutex> g(ann_m_);
+    return c->ann;
+}
+
+void Pipeline::give_zones(Cam* c) {
+    const std::shared_ptr<Annotator> a = annotator(c);
+    if (!a) return;
+    std::vector<Annotator::Zone> zs;
+    for (auto& z : c->zone_def) {
+        auto nm = c->zone_names.find(z.first);
+        zs.push_back(Annotator::Zone{z.first, nm == c->zone_names.end() ? std::string() : nm->second, z.second});
+    }
+    a->set_zones(std::move(zs));
+}
+
+// Every decoded frame of a camera somebody watches with the boxes drawn: a copy of it goes to the camera's annotator.
+void Pipeline::on_decoded(CamSource* src, AVFrame* f, cudaStream_t s) {
+    Cam* cam = cams_[src->id].get();
+    if (!cam->ann_on) return;
+    if (const std::shared_ptr<Annotator> a = annotator(cam))
+        a->push_frame(f, src->fid, src->dec->t_arrival(), src->dec->fps(), src->dec->matrix(), s);
+}
+
+void Pipeline::set_video(int cam, int mode) {
+    Cam* c = cams_[cam].get();
+    c->src.dec->set_relay(mode == 1);
+    std::shared_ptr<Annotator> old;     // ends outside the lock: it waits for its thread
+    {
+        std::lock_guard<std::mutex> g(ann_m_);
+        if (mode == 2 && !cfg_.live_video.empty()) {
+            if (c->ann && !c->ann->failed()) return;
+            old = std::move(c->ann);
+            c->ann = std::make_shared<Annotator>(
+                cam, cfg_.live_video, DecodePool::hw_device(cam),
+                [this, cam](const VideoPiece& p) { on_video(cam, p); },
+                [cam](const std::string& why) {
+                    char buf[512];
+                    std::snprintf(buf, sizeof(buf), "{\"event\":\"video_failed\",\"cam\":%d,\"detail\":\"%.300s\"}\n", cam,
+                                  json_text(why).c_str());
+                    put_line(buf);
+                },
+                [this](int label) {
+                    std::lock_guard<std::mutex> g(names_m_);
+                    auto it = names_.find(label);
+                    return it == names_.end() ? std::string() : it->second;
+                });
+            c->ann_on = true;
+        } else {
+            c->ann_on = false;
+            old = std::move(c->ann);
+        }
+    }
+    if (mode == 2) {
+        std::lock_guard<std::mutex> g(zones_m_);
+        give_zones(c);
+    }
+    // The old one ends here, on the control thread, not on a decode or track thread that still holds it for a moment:
+    // ending waits for its encoder. Nobody can take a new hold on it, so the count only falls.
+    while (old && old.use_count() > 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 void Pipeline::draw_zones(Cam* c) {
@@ -560,8 +641,7 @@ void Pipeline::draw_zones(Cam* c) {
 // A network camera connected, dropped or was detached: one event line.
 void Pipeline::on_camera(int cam, const CamStatus& st) {
     static const char* names[] = {"connecting", "online", "offline"};
-    std::string detail;
-    for (char ch : st.detail) detail += (ch == '"' || ch == '\\' || (unsigned char)ch < 0x20) ? ' ' : ch;
+    const std::string detail = json_text(st.detail);
     char buf[512];
     std::snprintf(buf, sizeof(buf), "{\"event\":\"camera\",\"cam\":%d,\"state\":\"%s\",\"w\":%d,\"h\":%d,\"fps\":%.2f,"
                   "\"codec\":\"%s\",\"detail\":\"%.300s\"}\n", cam, names[st.state], st.w, st.h, st.fps, st.codec.c_str(),
@@ -578,7 +658,8 @@ void Pipeline::on_video(int cam, const VideoPiece& p) {
     }
     char buf[640];
     std::snprintf(buf, sizeof(buf), "{\"event\":\"video\",\"cam\":%d,\"file\":\"%.400s\",\"seq\":%lld,\"n\":%d,\"key\":%d,"
-                  "\"bytes\":%zu}\n", cam, path.c_str(), (long long)p.first_seq, p.n, p.key ? 1 : 0, p.bytes);
+                  "\"bytes\":%zu%s}\n", cam, path.c_str(), (long long)p.first_seq, p.n, p.key ? 1 : 0, p.bytes,
+                  p.drawn ? ",\"drawn\":1" : "");
     put_line(buf);
 }
 
@@ -651,9 +732,15 @@ void Pipeline::run_live(int n) {
     //   E <cam> <track> <label>                              store this track's face as gallery row <label>
     //   G <label> <base64 of the row>                        a face kept from an earlier run: gallery row <label>
     //   G <label> -                                          no face in gallery row <label> any more
-    //   C <cam> <url>                                        read this camera from a network address (rtsp://...)
+    //   ZN <cam> <label> <base64 of the name>                the name of that zone, for the video with boxes drawn
+    //                                                        (a Z line for the camera forgets its zone names)
+    //   C <cam> <url>                                        read this camera from a network address (rtsp://...),
+    //                                                        or from a video file (a path: the rest of the line)
     //   C <cam> -                                            back to the camera's pipe
-    //   V <cam> <0|1>                                        that camera's video pieces off or on (--live-video)
+    //   V <cam> <0|1|2>                                      that camera's video (--live-video): 0 off, 1 the camera's
+    //                                                        own (network cameras), 2 with the boxes drawn in it
+    //   N <label> <base64 of the name> | N <label> -         the name written beside a face matched to gallery row
+    //                                                        <label> in the video with boxes drawn; "-" forgets it
     //   Q                                                    stop
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -679,12 +766,37 @@ void Pipeline::run_live(int n) {
         } else if (cmd == "C") {
             int cam = -1;
             std::string url;
-            is >> cam >> url;
-            if (is && cam >= 0 && cam < n) cams_[cam]->src.dec->set_url(url == "-" ? std::string() : url);
-        } else if (cmd == "V") {                    // video relay of a network camera on (1) or off (0)
-            int cam = -1, on = 0;
-            is >> cam >> on;
-            if (is && cam >= 0 && cam < n) cams_[cam]->src.dec->set_relay(on != 0);
+            is >> cam;
+            std::getline(is >> std::ws, url);       // the rest of the line: a file's path may hold blanks
+            while (!url.empty() && (url.back() == '\r' || url.back() == ' ')) url.pop_back();
+            if (cam >= 0 && cam < n && !url.empty()) cams_[cam]->src.dec->set_url(url == "-" ? std::string() : url);
+        } else if (cmd == "V") {                    // the camera's video: off, its own, or with the boxes drawn
+            int cam = -1, mode = 0;
+            is >> cam >> mode;
+            if (is && cam >= 0 && cam < n) set_video(cam, mode);
+        } else if (cmd == "N" || cmd == "ZN") {     // a name for a known face, or for a zone of a camera
+            int cam = 0, label = -1;
+            std::string b, name;
+            if (cmd == "ZN") is >> cam;
+            is >> label >> b;
+            bool ok = is && cam >= 0 && cam < n && label >= 0 && label < 4096 && b.size() <= 400;
+            if (ok && b != "-") {
+                size_t len = b.size() / 4 * 3;
+                if (len && b.back() == '=') --len;
+                if (len && b.size() > 1 && b[b.size() - 2] == '=') --len;
+                name.resize(len);
+                ok = b.size() % 4 == 0 && b64_decode(b, reinterpret_cast<unsigned char*>(&name[0]), len);
+            }
+            if (ok && cmd == "N") {
+                std::lock_guard<std::mutex> g(names_m_);
+                if (name.empty()) names_.erase(label);
+                else names_[label] = name;
+            } else if (ok) {
+                std::lock_guard<std::mutex> g(zones_m_);
+                if (name.empty()) cams_[cam]->zone_names.erase(label);
+                else cams_[cam]->zone_names[label] = name;
+                give_zones(cams_[cam].get());
+            }
         } else if (cmd == "E") {
             int cam = -1, label = -1;
             unsigned tid = 0;
@@ -717,6 +829,10 @@ void Pipeline::run_live(int n) {
     sched_cv_.notify_all(); q_cv_.notify_all(); det_free_cv_.notify_all(); rec_done_cv_.notify_all();
     ts.join(); tt.join(); tf.join();
     pool.stop();
+    for (auto& c : cams_) {             // no decode or track thread is left to hand an annotator anything
+        c->ann_on = false;
+        c->ann.reset();
+    }
     CK(cudaDeviceSynchronize());
     for (auto& c : cams_) { c->src.ring.free_all(); if (c->zone_mask) cudaFree(c->zone_mask); }
     cams_.clear();

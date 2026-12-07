@@ -212,7 +212,9 @@ run them by itself, give it a file (`FP_CAMERAS_FILE` under Settings):
 ```
 
 While a client takes a camera's video, the pieces pass through `/tmp/fplive` in the container's own writable
-layer, at the camera's bit rate, and are deleted as they are sent.
+layer, at the camera's bit rate (drawn video: about 2 Mbit/s for 720p), and are deleted as they are sent.
+Uploaded video files are kept there too, in `/tmp/fplive/uploads`: at most 8 files of at most 512 MB each
+(`FP_UPLOAD_MAX_MB`), deleted when their session ends.
 
 **Changing the list from the page** (`FP_CAMERAS_EDIT=1`). The service then writes the file, so mount the folder
 that holds it, writable by uid 10001, in place of the single read-only file:
@@ -240,6 +242,8 @@ service runs as. The format and what clients may then do are in
 - **FFmpeg:** 6.1 from Ubuntu's packages. It finds the NVIDIA decoder (NVDEC) at run time through `libnvcuvid`, which
   the NVIDIA Container Toolkit adds to the container only when the `video` capability is asked for. The image and
   the Compose file set `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`. The `nvidia/cuda` images leave `video` out.
+  Video with the boxes drawn needs the GPU's encoder too: Ubuntu's `libavcodec60` has `h264_nvenc`, and the same
+  `video` capability adds the driver's `libnvidia-encode.so.1`. Nothing was added to the image for it.
 - **In the runtime image:** the CUDA runtime library, FFmpeg's libraries, Python for the bridge, `tini`, the
   `fastpipe` binary, `build_engines.sh`, `bridge.py`, `presence.py`, `index.html`, `entrypoint.sh` and
   `healthcheck.py`. No compiler, no headers, no models, no engines.
@@ -298,7 +302,7 @@ client rounds it to the other side; this was not verified.
 - `healthcheck.py`: exit code 0 on 200, exit code 1 with the reasons on 503.
 - `docker compose config` (Compose 5.0.1) accepts the current `docker-compose.yml`, with and without
   `FP_CAMERAS_FILE`.
-- The bridge with and without a camera list: `fastpipe-dev/live/test/test_bridge.py`, 52 tests.
+- The bridge with and without a camera list: `fastpipe-dev/live/test/test_bridge.py`, 66 tests.
 
 **Not run, so not known to work:**
 
@@ -319,9 +323,17 @@ client rounds it to the other side; this was not verified.
 - **The page against the container with video back.** The page's video playback was tried on a Mac against a
   stand-in for `fastpipe`, not against the GPU.
 - **More than 15 minutes** of running.
-- **The image since 6 December 2026.** The service moved to `fastpipe/service/`: the Dockerfile, its ignore file
-  and `entrypoint.sh` name the new paths (in the image: `/opt/fastpipe/service/bridge.py`). No image was built
-  since, so the image of 3 December is the last one known to work, and it holds the older `fastpipe` and bridge.
+- **The image's entry script, service and health check since 6 December 2026.** The service moved to
+  `fastpipe/service/`: the Dockerfile, its ignore file and `entrypoint.sh` name the new paths (in the image:
+  `/opt/fastpipe/service/bridge.py`). On 7 December 2026 the image was built from the code with drawn video on a
+  Tesla T4 in the cloud (665 MB, compiled without a warning), and `fastpipe` ran in it with engines and TensorRT
+  from the host: 32 cameras with drawn video for all of them, started by a test script
+  ([results](pipeline.md#video-with-the-boxes-drawn-before-and-after)). The container was then started the
+  normal way, `entrypoint.sh` with the engines mounted read-only, with the current `fastpipe/service/` folder
+  mounted over the image's (the image was built with the older bridge and page) and readable by uid 10001:
+  `/readyz` 200, an upload, a three-camera session with drawn video, and the page in a browser all worked. The
+  image was not rebuilt with the current service files in it, and Docker's health state and Compose were not
+  looked at for that build.
 - **Stored faces (`FP_DB`).** The image has no `psycopg`, so the service does not start in it with `FP_DB` set.
 - **Podman and the Quadlet file** in [supervision.md](supervision.md).
 

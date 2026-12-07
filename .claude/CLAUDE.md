@@ -52,7 +52,9 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   EdgeFace is CC BY-NC-SA 4.0, the InsightFace weights are non-commercial).
 - **The service** is `fastpipe/service/bridge.py` over `fastpipe --live`: one session at a time, up to 16 cameras
   (`FP_MAX_CAMS`, at most 64), no login. A camera is an IP camera read over RTSP by the pipeline itself (H.264 or
-  H.265, its own size, reconnects by itself) or video pushed by a browser. `GET /presence` gives one record per
+  H.265, its own size, reconnects by itself), a video file on the machine (a clip in `FP_CLIPS` or an upload
+  through `POST /upload`; the pipeline plays it at its own frame rate, in a loop; not allowed in `FP_CAMERAS`),
+  or video pushed by a browser. `GET /presence` gives one record per
   camera, zone and second (`fastpipe/service/presence.py`). Endpoints, data formats and the `/healthz` and
   `/readyz` probes are in `docs/api.md`.
 - **Two ways to run a session.** A client starts it and it ends when that client's WebSocket closes. Or
@@ -62,10 +64,21 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   cameras (`camera_add`, `camera_remove`). The service writes the file and starts the pipeline again: about 10
   seconds without results on the test GPU, and names are lost. No login. Run on the GPU by script, in the page
   only against the stand-in, never in the container.
-- **Video back to clients** is for IP cameras only: the pipeline writes about one second of the camera's own
-  encoded video per file (`--live-video`, format `FPV1`, each frame with the number of its result line), and the
-  bridge forwards each file as one binary message to the clients that asked for that camera. The page decodes it
-  with WebCodecs and shows it about 1.3 s late with the boxes of the same frame. Nothing is re-encoded.
+- **Video back to clients has the boxes drawn in** (`FP_VIDEO=drawn`, the default; owner's request, 7 December
+  2026: the browser should only play). For each camera somebody watches (`V <cam> 2`), `fastpipe/src/annotate.cpp`
+  copies every decoded frame on the GPU, pairs it with the boxes of the same frame number, draws boxes, track
+  numbers, names and zone outlines with kernel K9 (5x7 dot font, ASCII only) and encodes it with NVENC
+  (`h264_nvenc`, a key frame a second, files of about 0.2 s, format `FPV1` with codec byte `0x81`). The bridge
+  forwards each file as one binary message; the page plays it with WebCodecs and keeps the result lines for
+  clicks, the people list and zone counts. Names reach the pipeline as `N` and `ZN` lines. `FP_VIDEO=raw` is the
+  older way, for IP cameras only: the camera's own video in one-second files (`V <cam> 1`), boxes drawn by the
+  page. `GET /config` tells a client which.
+- **What drawn video costs** (Tesla T4, 7 December 2026, pipeline alone): about 3% of the encoder, 66 MiB of GPU
+  memory and 1 to 2% of a CPU core per watched 720p camera; 32 of 32 watched left every camera at 29.9 results a
+  second with the encoder 77% busy. When many start at once the video starts 0.5 to 2.6 s late and about 75
+  frames per camera are left out, once. "GPU busy" on that machine varies by up to 8 points between equal runs.
+  Through the service on the T4 (three cameras: IP camera, clip, upload) names and zone names were in the
+  picture, and the page in Chrome showed a frame 0.3 s after it reached the browser. Table: `docs/pipeline.md`.
 - **Faces kept between runs:** with `FP_DB` (PostgreSQL, `psycopg` 3) and `FP_FACE_KEY`, the bridge writes each
   named face (embedding and 112x112 picture, encrypted with pgcrypto) into the recorder's `face_templates` and
   loads every one into the pipeline at each start (`fastpipe/service/faces.py`, migration `002_faces.sql`,
@@ -74,15 +87,17 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   (`fastpipe-dev/live/test/faces_run.py`); not in the container (no `psycopg` there), not on the laptop, not in
   the page. No way yet to add a person from a photo file.
 - **Service tests without a GPU:** `fastpipe-dev/live/test/test_bridge.py` runs the bridge against
-  `fake_fastpipe.py` (52 tests, about 80 seconds). `test_faces.py` beside it needs a PostgreSQL at `FP_TEST_DB`
+  `fake_fastpipe.py` (66 tests, about 90 seconds). `test_faces.py` beside it needs a PostgreSQL at `FP_TEST_DB`
   for most of its 15 tests.
 - **IP cameras were tested only with a stand-in RTSP server** (`fastpipe-dev/live/test/rtsp_server.py`), never with a
   real camera: 48 cameras at 720p 30 fps keep every frame on the test GPU, 64 lose about a fifth. A camera list of
-  16 ran 15 minutes in the container with flat memory. The page's video playback was tried only against the
-  stand-in pipeline on a Mac, never against the GPU. The table and the not-tested list are in
+  16 ran 15 minutes in the container with flat memory. The page played drawn video from a T4 on 7 December 2026 (Chrome on
+  a Mac, two cameras, one viewer); `raw` video in the page was tried against the stand-in pipeline only. The table and the not-tested list are in
   `docs/service.md`.
 - **Docker:** `fastpipe-dev/deploy/`. The image takes TensorRT from the host by default (mounted at `/opt/tensorrt`,
   662 MB image); `TENSORRT=bundled` puts it in the image. Built and run on the test machine on 3 December 2026.
+  Built again from the drawn-video code on a T4 on 7 December 2026; only `fastpipe` was run in that build, not
+  the entry script, the bridge or the health check.
   Docker restarts a crashed container but not an unhealthy one; `docs/supervision.md` compares the ways
   to fix that. `docs/docker.md` says what has and has not been tested.
 - **Tesla T4:** ran once on a Google Cloud spot instance (Ubuntu 22.04, FFmpeg 4.4, no Docker): 32 stand-in

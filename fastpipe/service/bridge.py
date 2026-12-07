@@ -9,19 +9,43 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
   GET /clip/<name> one test clip (byte ranges supported)
   GET /ws          WebSocket
       text   {"op":"start","cams":N,"zoom":0.5} | {"op":"start","sources":[null,"rtsp://...",{"url":"rtsp://...","id":"gate"}]}
-             {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach an IP camera while running
+             A source is null (frames are pushed), an address, or an object with "id" (optional) and one of "url",
+             "clip" (the name of a file in FP_CLIPS: {"clip":"door.mp4"}) or "upload" (an id POST /upload gave:
+             {"upload":"<32 hex>.mp4"}). The pipeline plays a clip or an upload as a camera and starts it again at its end.
+             {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach a camera while running
+                                                          (or "clip":... / "upload":... in place of "url")
              {"op":"zones","cam":i,"zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}
              {"op":"enroll","cam":i,"track":t,"label":l,"name":"Asha"} | {"op":"stop"}
              {"op":"forget","label":l}                    the face stored under that label is dropped
-             {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of an IP camera
+             {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of a camera (see FP_VIDEO)
+             {"op":"results","on":true|false}             take, or stop taking, frame-result JSON on this socket
+                                                          (default on); reply: {"event":"results","on":true|false}
              {"op":"camera_add","url":"rtsp://...","id":"gate"} | {"op":"camera_remove","cam":i}
                                                           change the camera list (only with FP_CAMERAS_EDIT, below)
       binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B), for cameras with no address
       back   fastpipe's result and event lines, unchanged (never its "video" lines), plus
              {"event":"log"|"stopped"|"error"|"video"|"session"|"zones_set"|"name"|"cameras_saved",...}
-             binary: about a second of a subscribed camera's video, the file fastpipe wrote ("FPV1" ...), unchanged
+             Every client learns the video mode (FP_VIDEO): "video":"drawn"|"raw" is in fastpipe's "ready" event and in
+             the "session" event. The answer to op video is {"event":"video","cam":i,"state":"on"|"off"|"rejected",
+             "drawn":true|false,"detail":...}. If fastpipe cannot make the picture for a camera, its subscribers get
+             {"event":"video","cam":i,"state":"off","drawn":...,"detail":<why>} and a later "on" for it is rejected.
+             binary: about a second of a subscribed camera's video, the file fastpipe wrote ("FPV1" ...), unchanged.
+             Byte 5 of the file is the codec: 1 = H.264; with bit 0x80 set (0x81) the boxes, names and zone outlines
+             are drawn in the picture (FP_VIDEO=drawn), without it the camera's own video is sent (FP_VIDEO=raw).
              A message that cannot be carried out is answered with {"event":"error","message":...}; the
              connection stays.
+  POST /upload     the raw bytes of a video file, which a session can then play as a camera ({"upload":id}). Headers:
+                   X-FP-Upload: 1 (required, else 403: a custom header cannot be sent by another site's page without a
+                   preflight, which this server does not answer), Content-Length (required, 411; at most FP_UPLOAD_MAX_MB,
+                   413), X-FP-Name: the file's own name, used for its extension only (mp4, m4v, mov, mkv, webm, ts, h264,
+                   h265; mp4 when the header is absent, 415 for any other). Answer {"upload":"<32 hex>.<ext>","bytes":n}.
+                   409 when the service runs a standing session (FP_CAMERAS), or 8 uploads are stored and a running
+                   session uses all of them (otherwise the oldest one no session uses is deleted to make room). 400 for
+                   an empty body, a bad length or a body that ends early. An upload is deleted when the session that uses
+                   it ends, and everything left in <FP_PIPES>/uploads is deleted when the bridge starts.
+  GET /config      what the page may rely on before it starts a session:
+                   {"video":"drawn"|"raw","uploads":true|false,"upload_max_mb":512,"standing":true|false}
+                   (uploads is false when the service runs a standing session)
   GET /presence    who is in each camera and zone, one record per second (presence.py has the rules):
                    [{"CamID":"0","ZoneID":"1","Time_stamp":"2026-12-03T10:15:42Z","Users":["Asha"],"Unknown":2},...]
                    ?since=<unix seconds> for every second from then on (default: the newest finished second),
@@ -35,15 +59,18 @@ Who gets a session's output:
   With FP_CAMERAS=<file> the bridge runs one standing session by itself, from that file:
       [{"url":"rtsp://...","id":"gate","zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}, ...]   (id, zones optional)
   fastpipe is started again whenever it exits (run_standing has the timing). Every WebSocket is a viewer: it gets one
-  "session" event that describes the session, then every result and event. A viewer may send zones, enroll and video;
-  start, stop and camera are refused. Viewers come and go without touching the session.
+  "session" event that describes the session, then events and, by default, every frame result. A viewer may send
+  results, zones, enroll, forget and video; start, stop and camera are refused. Viewers come and go without touching the session.
   With FP_CAMERAS_EDIT=1 as well, the file is the bridge's to write: a viewer may add a camera (camera_add) and remove
   one (camera_remove), and the zones a viewer sets are saved too. After each change of the list the bridge writes the
   file and starts fastpipe again from it (the rules are above edit_cameras). The file may then be missing or hold an
   empty list: the bridge waits for the first camera. Addresses are taken and never given back.
 
 Environment: FP_PORT, FP_HOST (address to listen on, default loopback), FP_BIN, FP_ENGINES, FP_REC, FP_CLIPS, FP_PIPES,
-FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64), FP_START_GRACE_S, FP_STALL_S,
+FP_MAX_CAMS (camera slots one session may ask for, default 16, at most 64),
+FP_VIDEO (drawn, the default: fastpipe draws the boxes, names and zones into the video and encodes it again, for every
+camera slot, pushed frames included; raw: the camera's own video as it came, IP cameras only, the page draws the boxes),
+FP_UPLOAD_MAX_MB (largest POST /upload body, default 512), FP_START_GRACE_S, FP_STALL_S,
 FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S,
 FP_CAMERAS (the camera list of the standing session), FP_CAMERAS_EDIT (set: clients may change that list and the
 bridge writes the file), FP_RESTART_OK_S (see run_standing, default 60),
@@ -56,6 +83,13 @@ Faces:
   every face fastpipe stores is written to the database with its name and the picture it was made from, and every
   stored face is given back to fastpipe each time it starts, so names outlast a restart of the pipeline, of the
   bridge and of the machine. Without FP_DB nothing changes and nothing but the standard library is needed.
+Zone names: after each zone list ("Z <cam> ...") the bridge sends one "ZN <cam> <zone id> <Base64 of the name>" for every
+  zone that has a name, because fastpipe forgets a camera's zone names whenever it gets that camera's zone list.
+Names: a name given to a face is also sent to fastpipe ("N <label> <Base64 of the name>"; "N <label> -" removes it) so that
+  it can write the name beside the face in the drawn video. Names are never written to the log.
+Files: a clip or an upload is sent to fastpipe as a path ("C <cam> <path>", the rest of the line). The path stays on the
+  server: a client only ever sees {"clip": name} or {"upload": id}, and the path is blanked out of any line fastpipe
+  prints. Clips and uploads are for a client's own session: the FP_CAMERAS file and camera_add take rtsp:// cameras only.
 The bridge has no login: whoever can reach the port can run the pipeline and read the probes.
 A camera address can carry a password: it goes to fastpipe and nowhere else, not to the log and not to a client.
 """
@@ -67,10 +101,12 @@ import os
 import queue
 import re
 import socket
+import shutil
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -89,6 +125,18 @@ REC = os.environ.get("FP_REC", "rec_edgeface_s_fp16.plan")      # recogniser eng
 CLIPS = os.environ.get("FP_CLIPS", "/mnt/e/bench")
 PIPES = os.path.abspath(os.environ.get("FP_PIPES", "/tmp/fplive"))      # folder for the camera pipes and video pieces
 MAX_CAMS = max(1, min(64, int(os.environ.get("FP_MAX_CAMS", "16"))))   # camera slots one session may ask for
+VIDEO = os.environ.get("FP_VIDEO", "drawn")                     # drawn: boxes drawn into the video by fastpipe; raw: as it came
+if VIDEO not in ("drawn", "raw"):
+    raise SystemExit("FP_VIDEO is drawn or raw")
+UPLOADS = os.path.join(PIPES, "uploads")                        # files clients posted (POST /upload), mode 0700
+UPLOAD_MAX_MB = float(os.environ.get("FP_UPLOAD_MAX_MB", "512"))
+if UPLOAD_MAX_MB == int(UPLOAD_MAX_MB):
+    UPLOAD_MAX_MB = int(UPLOAD_MAX_MB)
+UPLOAD_MAX = int(UPLOAD_MAX_MB * (1 << 20))
+UPLOAD_KEEP = 8                                                 # stored uploads at most
+UPLOAD_EXTS = ("mp4", "m4v", "mov", "mkv", "webm", "ts", "h264", "h265")
+UPLOAD_ID = re.compile(r"[0-9a-f]{32}\.(?:" + "|".join(UPLOAD_EXTS) + ")")
+CLIP_NAME = re.compile(r"[A-Za-z0-9_.-]+\.mp4")                 # a clip's name, for GET /clip/<name> and {"clip": name}
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # readiness (GET /readyz); the rules are above readiness()
 START_GRACE_S = float(os.environ.get("FP_START_GRACE_S", "60"))     # a new session may take this long to report ready
@@ -132,6 +180,21 @@ def no_address(text):
     return re.sub(r"rtsps?://[^\s\"'<>]+", "rtsp://(address hidden)", text)
 
 
+VIDEO_MODE = 2 if VIDEO == "drawn" else 1       # the mode of "V <cam> <mode>": 2 boxes drawn in, 1 the camera's own video
+
+
+def name_line(label, name):
+    """The control line that gives fastpipe the name to write beside a face. Never logged."""
+    return f"N {label} {base64.b64encode(name.encode()).decode()}"
+
+
+def video_event(cam, state, detail=None):
+    m = {"event": "video", "cam": cam, "state": state, "drawn": VIDEO == "drawn"}
+    if detail is not None:
+        m["detail"] = detail
+    return json.dumps(m)
+
+
 def camera_url(u):
     """A network camera address fit to hand to the pipeline, or ValueError. Only rtsp:// and rtsps://, and no blanks
     or control characters: the address travels to fastpipe on one control line."""
@@ -140,16 +203,97 @@ def camera_url(u):
     return u
 
 
-def camera_source(s):
-    """One entry of start's "sources": None (frames are pushed), an address, or {"url":..., "id":...}."""
+# Files as cameras. A client names a clip or an upload; the path stays here (fastpipe gets it, nobody else).
+uploads_lock = threading.Lock()     # guards the four below; taken before session_lock, never after it
+uploads = {}                        # id -> size of each stored upload, oldest first
+uploads_busy = 0                    # bodies being received now (they count towards UPLOAD_KEEP)
+uploads_claimed = {}                # id -> how many commands have resolved it and not yet handed it to a session
+CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def file_in(root, name, what):
+    """The real path of the plain file `name` in the folder `root`, or ValueError (which never shows a path)."""
+    real, base = os.path.realpath(os.path.join(root, name)), os.path.realpath(root)
+    try:
+        ok = real != base and os.path.commonpath([real, base]) == base and stat.S_ISREG(os.stat(real).st_mode)
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        raise ValueError(f"no such {what}")
+    if CTRL.search(real) or "://" in real:
+        raise ValueError(f"this {what} cannot be handed to the pipeline (its path has control characters or ://)")
+    return real
+
+
+def clip_path(name):
+    if not isinstance(name, str) or not CLIP_NAME.fullmatch(name):
+        raise ValueError('a clip is the name of a file in the clips folder, like {"clip":"door.mp4"}')
+    return file_in(CLIPS, name, "clip")
+
+
+def upload_path(uid):
+    if not isinstance(uid, str) or not UPLOAD_ID.fullmatch(uid):
+        raise ValueError('an upload is the id POST /upload gave, like {"upload":"<32 hex>.mp4"}')
+    return file_in(UPLOADS, uid, "upload")
+
+
+def uploads_in_use():
+    """Ids of the uploads the running session plays, or that a command has resolved for one. The caller holds
+    uploads_lock."""
+    s = current()
+    used = {f["upload"] for f in s.files if f and "upload" in f} if s else set()
+    return used | set(uploads_claimed)
+
+
+def unclaim(ids):
+    with uploads_lock:
+        for u in ids:
+            uploads_claimed[u] = uploads_claimed.get(u, 1) - 1
+            if uploads_claimed[u] <= 0:
+                del uploads_claimed[u]
+
+
+def drop_uploads(ids):
+    """Delete these uploads, unless a session plays them or a command is about to hand them to one."""
+    with uploads_lock:
+        used = uploads_in_use()
+        for u in ids:
+            if u in used:
+                continue
+            uploads.pop(u, None)
+            try:
+                os.unlink(os.path.join(UPLOADS, u))
+            except OSError:
+                pass
+
+
+def camera_source(s, claims=None):
+    """One entry of start's "sources": None (frames are pushed), an address, or an object with "id" and one of "url",
+    "clip", "upload". Returns None, or {"url": what fastpipe is given after "C <cam> " (an address or a real path),
+    "id": ..., "file": None | {"clip": name} | {"upload": id}}. An upload that is resolved is added to `claims` (and
+    protected from deletion until unclaim)."""
     if s is None:
         return None
     if isinstance(s, dict):
         cid = s.get("id")
         if cid is not None and not (isinstance(cid, str) and re.fullmatch(r"[\x20-\x7e]{1,64}", cid)):
             raise ValueError("a camera id is 1 to 64 plain characters")
-        return None if s.get("url") is None and cid is None else {"url": s.get("url") and camera_url(s["url"]), "id": cid}
-    return {"url": camera_url(s), "id": None}
+        kinds = [k for k in ("url", "clip", "upload") if s.get(k) is not None]
+        if len(kinds) > 1:
+            raise ValueError('a camera takes one of "url", "clip" and "upload"')
+        if not kinds:
+            return None if cid is None else {"url": None, "id": cid, "file": None}
+        if kinds[0] == "clip":
+            return {"url": clip_path(s["clip"]), "id": cid, "file": {"clip": s["clip"]}}
+        if kinds[0] == "upload":
+            with uploads_lock:      # resolved and claimed in one step, so that nothing deletes it in between
+                path = upload_path(s["upload"])
+                if claims is not None:
+                    uploads_claimed[s["upload"]] = uploads_claimed.get(s["upload"], 0) + 1
+                    claims.append(s["upload"])
+            return {"url": path, "id": cid, "file": {"upload": s["upload"]}}
+        return {"url": camera_url(s["url"]), "id": cid, "file": None}
+    return {"url": camera_url(s), "id": None, "file": None}
 
 
 def fastpipe_args(pipes, cams, zoom):
@@ -181,13 +325,16 @@ class Session:
         self.sources = sources
         # per camera slot: its network address (None = frames are pushed over the WebSocket), the id to report it
         # under, and the last state fastpipe reported for a network camera
-        self.urls = [None] * cams
+        self.urls = [None] * cams       # an rtsp:// address or, for a clip or an upload, its real path (never shown)
+        self.files = [None] * cams      # for those: {"clip": name} or {"upload": id}, which is what clients may see
+        self.video_failed = {}          # camera slot -> why fastpipe cannot draw its video
         self.ids = [str(i) for i in range(cams)]
         self.net = [None] * cams
         self.t_net = None           # since when at least one network camera has been online
         for i, s in enumerate(sources or []):
             if s:
                 self.urls[i] = s["url"]
+                self.files[i] = s.get("file")
                 self.ids[i] = s["id"] or str(i)
         # what clients set. A run of the standing session takes the zones and the video subscriptions over from the
         # run before it (`prev`); the names go, because fastpipe has forgotten the faces they were given to.
@@ -226,7 +373,7 @@ class Session:
         """Make the camera pipes and start fastpipe. OSError when that cannot be done."""
         os.makedirs(PIPES, exist_ok=True)
         for name in os.listdir(PIPES):          # video pieces that a run which crashed left behind
-            if re.fullmatch(r"cam\d+\.\d+\.fpv(\.tmp)?", name):
+            if re.fullmatch(r"cam\d+\.d?\d+\.fpv(\.tmp)?", name):
                 try:
                     os.unlink(f"{PIPES}/{name}")
                 except OSError:
@@ -247,11 +394,12 @@ class Session:
         threading.Thread(target=self._stderr, daemon=True).start()
         threading.Thread(target=self._control, daemon=True).start()
 
-    def send(self, text):
+    def send(self, text, *, frame_result=False):
         """One text message to whoever watches this session: the client that owns it, or every client."""
         with hub:
             for c in (self.owner,) if self.owner else clients:
-                c.send(text)
+                if not frame_result or c.wants_results:
+                    c.send(text)
 
     def _stdout(self):
         try:
@@ -283,11 +431,14 @@ class Session:
             self.results_out += 1
             self.t_wait = None
             presence.feed(line, time.time())
-            return self.send(line)
+            return self.send(line, frame_result=True)
         if line.startswith('{"event":"video"'):
             return self._video_piece(line)      # never passed on: the line holds a path on this machine
+        if line.startswith('{"event":"video_failed"'):
+            return self._video_failed(line)     # not passed on: the subscribers get a video event of ours
         if "rtsp" in line:
             line = no_address(line)
+        line = self.scrub(line)
         note = name = None
         # In one step with the send: a client that connects just now learns of this line from its session event or
         # from the line itself, never from neither.
@@ -297,6 +448,10 @@ class Session:
                 for i in range(self.cams):
                     threading.Thread(target=self._writer, args=(i,), daemon=True).start()
                 self.ready = True
+                try:        # every client learns whether the video is drawn by fastpipe or the camera's own
+                    line = json.dumps(dict(json.loads(line), video=VIDEO), separators=(",", ":"))
+                except ValueError:
+                    pass
                 self._apply()
             elif line.startswith('{"event":"camera"'):
                 note = self._camera_event(line)
@@ -317,10 +472,12 @@ class Session:
                 self.control(f"C {i} {u}")
         for cam, zones in sorted(self.zones.items()):
             if zones:
-                self.control(zones_line({"cam": cam, "zones": zones}))
+                self.zone_controls(cam, zones)
         for cam, subs in sorted(self.video.items()):
             if subs:
-                self.control(f"V {cam} 1")
+                self.control(f"V {cam} {VIDEO_MODE}")
+        for label, name in sorted(self.names.items()):
+            self.control(name_line(label, name))
         self.load_faces()
 
     def load_faces(self):
@@ -330,17 +487,53 @@ class Session:
             return
         for label, name, row in faces.rows():
             self.control(f"G {label} {base64.b64encode(row).decode()}")
+            self.control(name_line(label, name))
             self.names[label] = name
             presence.set_name(label, name)
             self.send(json.dumps({"event": "name", "label": label, "name": name}))
 
     def _stderr(self):
         for raw in self.proc.stderr:
-            line = no_address(raw.decode("utf-8", "replace").rstrip())
+            line = self.scrub(no_address(raw.decode("utf-8", "replace").rstrip()))
             if line:
                 log("[fastpipe]", line)
                 if not self.gone:
                     self.send(json.dumps({"event": "log", "line": line[:300]}))
+
+    def scrub(self, text):
+        """`text` with the server paths of this session's files (and their folders) blanked: fastpipe may name one."""
+        for p in sorted({u for u in self.urls if u and "://" not in u}, key=len, reverse=True):
+            text = text.replace(p, "(file)")
+        if "/" in text:
+            for d in (UPLOADS, os.path.realpath(UPLOADS), CLIPS, os.path.realpath(CLIPS)):
+                text = text.replace(d, "(folder)")
+        return text
+
+    def zone_controls(self, cam, zones):
+        """The control lines for the zones of one camera: its Z line, then a ZN line for each zone that has a name
+        (fastpipe forgets the names when it gets a Z line). The caller holds hub."""
+        self.control(zones_line({"cam": cam, "zones": zones}))
+        for z in zones:
+            if z.get("name"):
+                self.control(f"ZN {cam} {z['id']} {base64.b64encode(z['name'].encode()).decode()}")
+
+    def _video_failed(self, line):
+        """fastpipe cannot make the drawn video of a camera and will not try again: end that camera's subscriptions."""
+        try:
+            m = json.loads(line)
+            cam = m["cam"]
+            if type(cam) is not int or not 0 <= cam < self.cams:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return
+        detail = (self.scrub(no_address(str(m.get("detail") or "")))[:200]
+                  or "the video of this camera could not be made")
+        with hub:
+            self.video_failed[cam] = detail
+            gone = self.video.pop(cam, ())
+            for c in gone:
+                c.send(video_event(cam, "off", detail))
+        log(f"video of camera {cam} failed: {detail}")
 
     def _camera_event(self, line):
         """fastpipe says a network camera is connecting, online or offline. Returns a line for the log."""
@@ -382,6 +575,7 @@ class Session:
         if not name:
             return None, line
         self.names[key[2]] = name
+        self.control(name_line(key[2], name))
         presence.set_name(key[2], name)     # the name GET /presence reports for this person
         if faces is not None:
             try:
@@ -432,13 +626,16 @@ class Session:
                 for c in self.video.get(cam, ()):
                     c.send_binary(data)
 
-    def camera(self, i, url, cam_id=None):
-        """Attach a network camera to slot i, or detach it (url None): the slot takes pushed frames again. Either way
-        the slot's video subscriptions end, because the camera they were for is gone."""
+    def camera(self, i, url, cam_id=None, file=None):
+        """Attach a network camera (or a file: `url` is its path, `file` what clients may see of it) to slot i, or
+        detach it (url None): the slot takes pushed frames again. Either way the slot's video subscriptions end,
+        because the camera they were for is gone. Returns the file the slot played before."""
         if not 0 <= i < self.cams:
             raise ValueError(f"this session has camera slots 0 to {self.cams - 1}")
         with hub:
-            self.urls[i] = url
+            before = self.files[i]
+            self.urls[i], self.files[i] = url, file
+            self.video_failed.pop(i, None)
             if cam_id:
                 self.ids[i] = cam_id
                 presence.set_camera(i, cam_id)
@@ -451,8 +648,8 @@ class Session:
                     self.control(f"V {i} 0")
                 self.control(f"C {i} {url or '-'}")
             for c in gone:
-                c.send(json.dumps({"event": "video", "cam": i, "state": "off",
-                                   "detail": "the camera in this slot was changed"}))
+                c.send(video_event(i, "off", "the camera in this slot was changed"))
+        return before
 
     def set_zones(self, cam, zones):
         """Replace the zones of camera slot `cam` with these (from zone_defs). The viewers of the standing session
@@ -460,7 +657,7 @@ class Session:
         self.zones[cam] = zones
         presence.set_zones(cam, zones)
         if self.ready:              # before that, the ready handler sends them
-            self.control(zones_line({"cam": cam, "zones": zones}))
+            self.zone_controls(cam, zones)
         if not self.owner:
             self.send(json.dumps({"event": "zones_set", "cam": cam, "zones": zones}))
 
@@ -478,6 +675,7 @@ class Session:
         check, within a few seconds), from the names, and from the database. The caller holds hub."""
         if self.alive and self.ready:
             self.control(f"G {label} -")
+            self.control(f"N {label} -")
         self.names.pop(label, None)
         presence.drop(label)                # a track may carry the label a little longer: a face with no name
         if faces is not None:
@@ -494,7 +692,7 @@ class Session:
         else:
             subs.discard(client)
         if bool(subs) != had and self.ready:        # before that, the ready handler turns the relays on
-            self.control(f"V {cam} {1 if subs else 0}")
+            self.control(f"V {cam} {VIDEO_MODE if subs else 0}")
 
     def _writer(self, i):
         try:
@@ -585,6 +783,7 @@ def stop_session(reason=None, new=None, by=None):
         if reason and s.alive and s.owner is not by:    # tell the page that owned it why its boxes stop
             s.send(json.dumps({"event": "stopped", "code": 0, "reason": reason}))
         s.stop()
+        drop_uploads([f["upload"] for f in s.files if f and "upload" in f])     # the uploads it played go with it
 
 
 def session_event(s):
@@ -592,7 +791,7 @@ def session_event(s):
     fastpipe has stopped. No camera addresses. The caller holds hub."""
     idle = {"state": "connecting" if s.alive else "offline", "w": 0, "h": 0, "fps": 0, "codec": "",
             "detail": "" if s.alive else "the pipeline is not running"}
-    return json.dumps({"event": "session", "standing": True, "editable": CAMERAS_EDIT,
+    return json.dumps({"event": "session", "standing": True, "editable": CAMERAS_EDIT, "video": VIDEO,
                        "ready": s.alive and s.ready, "cams": s.cams,
                        "cameras": [dict({"cam": i, "id": s.ids[i]}, **(s.net[i] or idle)) for i in range(s.cams)],
                        "zones": {str(cam): z for cam, z in sorted(s.zones.items()) if z},
@@ -605,6 +804,8 @@ def check_cameras(cams):
     out, ids = [], set()
     for i, c in enumerate(cams):
         try:
+            if isinstance(c, dict) and (c.get("clip") is not None or c.get("upload") is not None):
+                raise ValueError("a camera list takes rtsp:// cameras only; a clip or an upload is for a client's own session")
             if not isinstance(c, dict) or not isinstance(c.get("url"), str):
                 raise ValueError('an entry looks like {"url": "rtsp://...", "id": "gate", "zones": [...]}')
             src = camera_source({"url": c["url"], "id": c.get("id")})
@@ -734,6 +935,8 @@ def edit_cameras(client, what, msg):
             old = current()
             cams = camera_list(old)
         if what == "camera_add":
+            if msg.get("clip") is not None or msg.get("upload") is not None:
+                raise ValueError("camera_add takes rtsp:// cameras only; a clip or an upload is for a client's own session")
             if len(cams) >= MAX_CAMS:
                 raise ValueError(f"the camera list is full: it holds {MAX_CAMS} cameras (FP_MAX_CAMS sets the limit)")
             if msg.get("url") is None:
@@ -756,8 +959,7 @@ def edit_cameras(client, what, msg):
             with session_lock:
                 session = new
             for cam, c in ended:
-                c.send(json.dumps({"event": "video", "cam": cam, "state": "off",
-                                   "detail": "the camera list was changed"}))
+                c.send(video_event(cam, "off", "the camera list was changed"))
             if old.cams:
                 new.send(json.dumps({"event": "stopped", "code": None, "restart_s": 0,
                                      "reason": "The camera list was changed. The pipeline is started again with it."
@@ -1227,6 +1429,7 @@ class Client:
 
     def __init__(self, ws):
         self.ws = ws
+        self.wants_results = True   # per connection, independent of session and video subscriptions; guarded by hub
         self.cv = threading.Condition()
         self.q = deque()            # (binary, payload)
         self.bytes = 0
@@ -1344,12 +1547,20 @@ def start(client, mine, msg):
     """A client's start command; `mine` is the session it has. Returns the session it owns afterwards: the new one;
     `mine` when the command is refused (the client has been told why, and nothing has changed); or None when
     fastpipe could not be started."""
+    claims = []                     # uploads this command resolved: kept until the new session holds them
+    try:
+        return _start(client, mine, msg, claims)
+    finally:
+        unclaim(claims)
+
+
+def _start(client, mine, msg, claims):
     try:
         sources = msg.get("sources")
         if sources is not None:
             if not isinstance(sources, list):
                 raise ValueError('"sources" is a list with one entry per camera')
-            sources = [camera_source(s) for s in sources]
+            sources = [camera_source(s, claims) for s in sources]
         cams = len(sources) if sources is not None else int(msg.get("cams", 1))
         if not 1 <= cams <= MAX_CAMS:
             raise ValueError(f"one session takes 1 to {MAX_CAMS} cameras, not {cams}")
@@ -1387,9 +1598,17 @@ def command(client, mine, data):
     s = None                        # the session this command queued control lines for
     keep = False                    # zones were set and the camera list is the bridge's to write: save them
     try:
+        if what == "results":
+            on = msg.get("on")
+            if type(on) is not bool:
+                raise ValueError('results takes true or false: {"op":"results","on":false}')
+            with hub:               # order the acknowledgment with respect to frame results in this client's queue
+                client.wants_results = on
+                client.send(json.dumps({"event": "results", "on": on}))
+            return mine
         if STANDING and what in ("start", "stop", "camera"):
             raise ValueError(f'"{what}" is not available: this service runs a fixed list of cameras (FP_CAMERAS). '
-                             'A client can send zones, enroll and video'
+                             'A client can send results, zones, enroll, forget and video'
                              + (", and camera_add and camera_remove to change the list." if CAMERAS_EDIT else "."))
         if what in ("camera_add", "camera_remove"):
             if not CAMERAS_EDIT:
@@ -1411,9 +1630,16 @@ def command(client, mine, data):
             try:
                 if not (mine and mine.alive):
                     raise ValueError("no session is running: send start first")
-                url, s = msg.get("url"), mine
-                cid = (camera_source({"url": None, "id": msg.get("id")}) or {}).get("id")
-                mine.camera(slot(msg, mine), camera_url(url) if url is not None else None, cid)
+                s = mine
+                claims = []
+                try:
+                    src = camera_source({k: msg.get(k) for k in ("url", "clip", "upload", "id")}, claims) \
+                        or {"url": None, "id": None, "file": None}
+                    before = mine.camera(slot(msg, mine), src["url"], src["id"], src["file"])
+                finally:
+                    unclaim(claims)
+                if before and "upload" in before:
+                    drop_uploads([before["upload"]])
             except ValueError as e:         # the session goes on; only this request failed
                 cam = msg.get("cam")
                 client.send(json.dumps({"event": "camera", "cam": cam if type(cam) is int else None,
@@ -1458,14 +1684,17 @@ def command(client, mine, data):
                     s, why = None, "no session is running"
                 elif not 0 <= cam < s.cams:
                     why = f"this session has camera slots 0 to {s.cams - 1}"
-                elif on and not s.urls[cam]:
+                elif on and VIDEO == "raw" and not s.urls[cam]:
                     why = "this camera slot takes pushed video; only an IP camera's video can be had"
+                elif on and VIDEO == "raw" and s.files[cam]:
+                    why = "this camera slot plays a file; only an IP camera's own video can be had"
+                elif on and cam in s.video_failed:
+                    why = s.video_failed[cam]
                 else:
                     s.set_video(client, cam, on)
-                client.send(json.dumps({"event": "video", "cam": cam, "detail": why,
-                                        "state": "rejected" if why else "on" if on else "off"}))
+                client.send(video_event(cam, "rejected" if why else "on" if on else "off", why))
         else:
-            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, forget, video, '
+            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, forget, video, results, '
                              'camera_add and camera_remove')
     except ValueError as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
@@ -1534,8 +1763,92 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        """POST /upload: see the top of this file. The body may stay unread when a request is refused, so the
+        connection always ends after the answer. Nothing here holds hub."""
+        global uploads_busy
+        self.close_connection = True
+        if self.path.split("?")[0] != "/upload":
+            return self._json(404, {"error": "not found"})
+        if self.headers.get("X-FP-Upload") != "1":
+            return self._json(403, {"error": "an upload needs the header X-FP-Upload: 1"})
+        if STANDING:
+            return self._json(409, {"error": "this service runs a fixed list of cameras (FP_CAMERAS): it takes no uploads"})
+        if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length") is None:
+            return self._json(411, {"error": "the request needs a Content-Length (the file's size)"})
+        try:
+            size = int(self.headers["Content-Length"])
+            if size < 1:
+                raise ValueError
+        except ValueError:
+            return self._json(400, {"error": "Content-Length is the size of the file in bytes, and the file is not empty"})
+        if size > UPLOAD_MAX:
+            return self._json(413, {"error": f"the file is larger than {UPLOAD_MAX / (1 << 20):g} MB (FP_UPLOAD_MAX_MB)"})
+        name = self.headers.get("X-FP-Name")
+        ext = "mp4" if name is None else os.path.splitext(name)[1][1:].lower()
+        if ext not in UPLOAD_EXTS:
+            return self._json(415, {"error": "the file must be one of: " + ", ".join(UPLOAD_EXTS)})
+        with uploads_lock:      # room for one more: the oldest upload that no session plays makes way
+            for u in [u for u in uploads if not os.path.exists(os.path.join(UPLOADS, u))]:
+                del uploads[u]          # a file somebody removed is not stored any more
+            while len(uploads) + uploads_busy >= UPLOAD_KEEP:
+                used = uploads_in_use()
+                old = next((u for u in uploads if u not in used), None)
+                if old is None:
+                    return self._json(409, {"error": f"{UPLOAD_KEEP} uploads are stored and a running session uses "
+                                                     "them all: stop it first"})
+                del uploads[old]
+                try:
+                    os.unlink(os.path.join(UPLOADS, old))
+                except OSError:
+                    pass
+            uploads_busy += 1
+        tmp = None
+        try:
+            os.makedirs(UPLOADS, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=UPLOADS, prefix=".part-")
+            left = size
+            self.connection.settimeout(60)      # a client that goes quiet for a minute is gone
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    while left > 0:
+                        b = self.rfile.read(min(left, 1 << 20))
+                        if not b:
+                            break
+                        f.write(b)
+                        left -= len(b)
+            except (socket.timeout, ConnectionError):
+                pass                            # the client is gone: left stays above 0
+            finally:
+                self.connection.settimeout(None)
+            if left:                            # the client went away
+                return self._json(400, {"error": "the body ended before Content-Length bytes"})
+            uid = os.urandom(16).hex() + "." + ext
+            os.rename(tmp, os.path.join(UPLOADS, uid))
+            tmp = None
+            with uploads_lock:
+                uploads[uid] = size
+            log(f"upload stored: {size} bytes")
+            return self._json(200, {"upload": uid, "bytes": size})
+        except OSError as e:
+            log("upload failed:", e.strerror or type(e).__name__)
+            try:
+                return self._json(500, {"error": f"the file could not be stored ({e.strerror or 'error'})"})
+            except OSError:
+                return None
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            with uploads_lock:
+                uploads_busy -= 1
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1543,6 +1856,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._ws()
         if path == "/healthz":
             return self._json(200, {"status": "ok", "uptime_s": round(time.monotonic() - T_BOOT, 1)})
+        if path == "/config":
+            return self._json(200, {"video": VIDEO, "uploads": not STANDING, "upload_max_mb": UPLOAD_MAX_MB,
+                                    "standing": STANDING})
         if path == "/readyz":
             r = readiness()
             return self._json(200 if r["ready"] else 503, r)
@@ -1631,9 +1947,22 @@ class Handler(BaseHTTPRequestHandler):
             log("browser disconnected" + (": it did not keep up with its messages" if client.slow else ""))
 
 
+def reset_uploads():
+    """An empty folder for uploads, readable by this user only: whatever an earlier run left there goes."""
+    os.makedirs(UPLOADS, mode=0o700, exist_ok=True)
+    os.chmod(UPLOADS, 0o700)
+    for name in os.listdir(UPLOADS):
+        p = os.path.join(UPLOADS, name)
+        try:
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+        except OSError:
+            pass
+
+
 def main():
     global session, faces
     cameras = load_cameras(CAMERAS_FILE) if STANDING else None      # a list that cannot be used ends the bridge here
+    reset_uploads()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     log(f"bridge listening on http://{HOST}:{PORT}  (fastpipe: {FASTPIPE})")
