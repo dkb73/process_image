@@ -7,7 +7,7 @@ it was built from are in `.claude/memory/`.
 
 | Path | Content |
 |---|---|
-| `fastpipe/` | Main code only. The GPU-resident pipeline (C++17, CUDA, TensorRT): `src/`, `CMakeLists.txt`, `setup/`. The service and camera page (`service/`: `bridge.py`, `presence.py`, `faces.py`, `index.html`). The recorder and database migrations (`recorder/`) |
+| `fastpipe/` | Main code only. The GPU-resident pipeline (C++17, CUDA, TensorRT): `src/`, `CMakeLists.txt`, `setup/`. The service and camera page (`service/`: `bridge.py`, `presence.py`, `faces.py`, `enroll_photo.py`, each with its parts in a `<name>_parts/` folder, and `index.html`). The recorder and database migrations (`recorder/`) |
 | `fastpipe-dev/` | Everything else: the service's start scripts and tests (`live/`), the Docker files and health check (`deploy/`), the detector's model file and its licence (`models/`), PostgreSQL with its backup and the recorder's tests (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
 | `docs/` | Every document. The root `README.md` lists them |
 

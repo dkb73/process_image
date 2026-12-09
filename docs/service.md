@@ -191,7 +191,9 @@ The same over HTTP, with the person's name: `POST /people` ([api.md](api.md#post
 ## Files
 
 `bridge.py`, `presence.py`, `faces.py`, `enroll_photo.py` and `index.html` are in `fastpipe/service/` (moved there on 6 December
-2026). The others are in `fastpipe-dev/live/`:
+2026). Each of the four Python files has its parts in a folder beside it (`bridge_parts/`, `presence_parts/`,
+`faces_parts/`, `enroll_photo_parts/`; split on 10 December 2026, no file over 200 lines). `bridge_parts/__init__.py`
+lists which file holds what. The others are in `fastpipe-dev/live/`:
 
 | File | Runs on | Purpose |
 |---|---|---|

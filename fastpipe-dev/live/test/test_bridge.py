@@ -31,10 +31,18 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIVE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "fastpipe", "service")     # bridge.py, presence.py, faces.py
+LIVE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "fastpipe", "service")     # bridge.py and its parts
 sys.path.insert(0, HERE)
 sys.path.insert(0, LIVE)
-import bridge  # noqa: E402    (only for the tests of its parts; the sessions run in a process of their own)
+# the parts of bridge.py, only for the tests of its parts; the sessions run in a process of their own
+from bridge_parts.cameras.listfile import check_cameras, save_cameras  # noqa: E402
+from bridge_parts.cameras.zones import zone_defs, zones_line  # noqa: E402
+from bridge_parts.core.config import SENDQ_MSGS  # noqa: E402
+from bridge_parts.core.log import no_address  # noqa: E402
+from bridge_parts.sessions import video  # noqa: E402
+from bridge_parts.sessions.session import Session  # noqa: E402
+from bridge_parts.web.client import Client  # noqa: E402
+from bridge_parts.web.websocket import WS  # noqa: E402
 import rtsp_session  # noqa: E402
 
 SECRET = "s3cret"
@@ -1539,7 +1547,7 @@ class NoUploadsWhenStanding(unittest.TestCase):
 
     def test_camera_list_takes_rtsp_only(self):
         with self.assertRaises(ValueError) as e:
-            bridge.check_cameras([{"url": GATE}, {"clip": "door.mp4"}])
+            check_cameras([{"url": GATE}, {"clip": "door.mp4"}])
         self.assertIn("rtsp://", str(e.exception))
         self.assertIn("camera 1", str(e.exception))
         self.assertNotIn(SECRET, str(e.exception))
@@ -1552,7 +1560,7 @@ class Parts(unittest.TestCase):
         a, b = socket.socketpair()
         self.addCleanup(a.close)
         self.addCleanup(b.close)
-        return bridge.Client(bridge.WS(a.makefile("rb"), a)), b
+        return Client(WS(a.makefile("rb"), a)), b
 
     def test_full_queue_closes_the_client(self):
         c, peer = self.client()             # the peer never reads
@@ -1564,7 +1572,7 @@ class Parts(unittest.TestCase):
         self.assertTrue(c.closed and c.slow)
         self.assertLessEqual(c.bytes, 0)
         c2, peer2 = self.client()
-        for i in range(bridge.SENDQ_MSGS + 50):     # small messages: the count is the limit
+        for i in range(SENDQ_MSGS + 50):     # small messages: the count is the limit
             c2.send("x" * 4096)
         self.assertTrue(c2.closed and c2.slow)
 
@@ -1596,17 +1604,17 @@ class Parts(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         pipes, outside = os.path.join(d, "pipes"), os.path.join(d, "outside.fpv")
         os.makedirs(os.path.join(pipes, "sub"))
-        old = bridge.PIPES, bridge.VIDEO_MAX, bridge.log
-        self.addCleanup(lambda: setattr(bridge, "PIPES", old[0]) or setattr(bridge, "VIDEO_MAX", old[1])
-                        or setattr(bridge, "log", old[2]))
-        bridge.PIPES, bridge.VIDEO_MAX, bridge.log = pipes, 1000, lambda *a: None
+        old = video.PIPES, video.VIDEO_MAX, video.log
+        self.addCleanup(lambda: setattr(video, "PIPES", old[0]) or setattr(video, "VIDEO_MAX", old[1])
+                        or setattr(video, "log", old[2]))
+        video.PIPES, video.VIDEO_MAX, video.log = pipes, 1000, lambda *a: None
         got = []
 
         class Taker:
             def send_binary(self, data):
                 got.append(data)
 
-        s = bridge.Session(2, None)         # not started: only its handling of a video line is used
+        s = Session(2, None)         # not started: only its handling of a video line is used
         s.video[0] = {Taker()}
 
         def piece(path, cam=0):
@@ -1646,42 +1654,42 @@ class Parts(unittest.TestCase):
         folder = tempfile.mkdtemp(prefix="fplist")
         self.addCleanup(shutil.rmtree, folder, True)
         path = os.path.join(folder, "cameras.json")
-        cams = bridge.check_cameras([{"url": GATE, "id": "gate", "zones": [LEFT, RIGHT]}, {"url": LOBBY}])
-        bridge.save_cameras(path, cams)
+        cams = check_cameras([{"url": GATE, "id": "gate", "zones": [LEFT, RIGHT]}, {"url": LOBBY}])
+        save_cameras(path, cams)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         with open(path) as f:
             text = f.read()
         self.assertEqual(text.count("\n"), 4)                   # one camera per line, between the brackets
-        self.assertEqual(bridge.check_cameras(json.loads(text)), cams)
+        self.assertEqual(check_cameras(json.loads(text)), cams)
         os.chmod(path, 0o640)                                   # the owner chose who may read it: that stays
-        bridge.save_cameras(path, cams[:1])
+        save_cameras(path, cams[:1])
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
-        bridge.save_cameras(path, [])
+        save_cameras(path, [])
         with open(path) as f:
             self.assertEqual(json.load(f), [])
         self.assertEqual(os.listdir(folder), ["cameras.json"])
         with self.assertRaises(ValueError) as e:
-            bridge.check_cameras([{"url": LOBBY}, {"url": GATE + " x"}])
+            check_cameras([{"url": LOBBY}, {"url": GATE + " x"}])
         self.assertIn("camera 1", str(e.exception))
         self.assertNotIn(SECRET, str(e.exception))
 
     def test_zone_defs(self):
-        self.assertEqual(bridge.zone_defs([{"id": 3, "name": " A ", "pts": [[-1, 0], [2, 0.123456789], [1, 1]]},
+        self.assertEqual(zone_defs([{"id": 3, "name": " A ", "pts": [[-1, 0], [2, 0.123456789], [1, 1]]},
                                            {"id": 4, "pts": [[0, 0], [1, 1]]}]),
                          [{"id": 3, "pts": [[0.0, 0.0], [1.0, 0.12346], [1.0, 1.0]], "name": "A"}])
-        self.assertEqual(bridge.zone_defs([]), [])
+        self.assertEqual(zone_defs([]), [])
         for bad in (None, {}, "x", [1], [{"id": True, "pts": [[0, 0], [1, 0], [1, 1]]}],
                     [{"id": 1, "pts": [[0, 0], [1, 0], [float("inf"), 1]]}],
                     [{"id": 1, "pts": [[0, 0], [1, 0], [10 ** 400, 1]]}]):
             with self.assertRaises(ValueError):
-                bridge.zone_defs(bad)
-        line = bridge.zones_line({"cam": 2, "zones": bridge.zone_defs([LEFT])})
-        self.assertEqual(line, bridge.zones_line({"cam": 2, "zones": [LEFT]}))     # the same line as before
+                zone_defs(bad)
+        line = zones_line({"cam": 2, "zones": zone_defs([LEFT])})
+        self.assertEqual(line, zones_line({"cam": 2, "zones": [LEFT]}))     # the same line as before
 
     def test_no_address(self):
-        self.assertEqual(bridge.no_address(f'cannot open {GATE}: refused, "rtsps://a:b@h/x" too'),
+        self.assertEqual(no_address(f'cannot open {GATE}: refused, "rtsps://a:b@h/x" too'),
                          'cannot open rtsp://(address hidden) refused, "rtsp://(address hidden)" too')
-        self.assertEqual(bridge.no_address("nothing to hide"), "nothing to hide")
+        self.assertEqual(no_address("nothing to hide"), "nothing to hide")
 
 
 if __name__ == "__main__":

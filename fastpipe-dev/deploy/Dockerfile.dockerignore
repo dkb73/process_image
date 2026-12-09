@@ -13,5 +13,10 @@
 !fastpipe/service/faces.py
 !fastpipe/service/enroll_photo.py
 !fastpipe/service/index.html
+!fastpipe/service/bridge_parts
+!fastpipe/service/presence_parts
+!fastpipe/service/faces_parts
+!fastpipe/service/enroll_photo_parts
+**/__pycache__
 !fastpipe-dev/deploy/entrypoint.sh
 !fastpipe-dev/deploy/healthcheck.py
