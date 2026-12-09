@@ -357,7 +357,7 @@ class Owner(unittest.TestCase):
         self.assertEqual((on["w"], on["h"], on["codec"]), (1280, 720, "h264"))
         r = v.wait(result(0))
         self.assertEqual(len(r["b"]), 2)
-        self.assertTrue(all(len(b) == 8 for b in r["b"]))
+        self.assertTrue(all(len(b) == 9 for b in r["b"]))      # the ninth is the match score
         self.assertEqual([b[4] for b in r["b"]], [1, 2])
         s = self.b.session()
         self.assertEqual((s["state"], s["cams"]), ("running", 2))

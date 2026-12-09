@@ -11,6 +11,7 @@
 !fastpipe/service/bridge.py
 !fastpipe/service/presence.py
 !fastpipe/service/faces.py
+!fastpipe/service/enroll_photo.py
 !fastpipe/service/index.html
 !fastpipe-dev/deploy/entrypoint.sh
 !fastpipe-dev/deploy/healthcheck.py

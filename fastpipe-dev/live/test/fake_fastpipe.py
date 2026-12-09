@@ -122,7 +122,7 @@ def inside(pts, x, y):
 
 
 def boxes(cam, seq):
-    """The two faces of one frame: [x1, y1, x2, y2, track, recognised, label, zone]."""
+    """The two faces of one frame: [x1, y1, x2, y2, track, recognised, label, zone, score]."""
     t = seq / FPS
     out = []
     for track, cx, cy, w, h in ((1, 140 + 1000 * (1 - abs(t / 8 % 2 - 1)), 250.0, 90, 110),
@@ -131,8 +131,10 @@ def boxes(cam, seq):
         for zid, pts in cam.zones:
             if inside(pts, cx / W, cy / H):
                 zone = zid
-        out.append("[%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d]" % (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, track,
-                                                         1 if seq >= 15 else 0, label_of(cam.i, track), zone))
+        label = label_of(cam.i, track)
+        out.append("[%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d,%.2f]" % (
+            cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, track, 1 if seq >= 15 else 0, label, zone,
+            0.0 if seq < 15 else 0.71 if label >= 0 else 0.22))
     return out
 
 

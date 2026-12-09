@@ -34,7 +34,7 @@ licences are in [model-results.md](model-results.md).
 | `fastpipe/src/` | The pipeline: decoder, CUDA kernels, GPU tracker, TensorRT wrapper, scheduler, and the step that draws boxes into the video and encodes it (`annotate.cpp`) |
 | `fastpipe/CMakeLists.txt` | Build file |
 | `fastpipe/setup/` | Install TensorRT, build the pipeline, prepare ONNX files, build engines and thresholds |
-| `fastpipe/service/` | The service and its camera page: `bridge.py`, `presence.py`, `faces.py`, `index.html` ([service.md](service.md)) |
+| `fastpipe/service/` | The service and its camera page: `bridge.py`, `presence.py`, `faces.py`, `enroll_photo.py`, `index.html` ([service.md](service.md)) |
 | `fastpipe/recorder/` | The recorder and the database migrations ([recorder.md](recorder.md)) |
 
 Everything else is in `fastpipe-dev/`: the service's start scripts and tests ([service.md](service.md)), the Docker

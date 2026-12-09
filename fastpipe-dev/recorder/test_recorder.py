@@ -39,7 +39,7 @@ class RecorderTest(unittest.TestCase):
         self.conn.execute(f"SET search_path TO {self.schema}")
         self.conn.execute("SET timezone TO 'UTC'")
         self.conn.commit()                  # so that a rollback in a test does not undo the two settings
-        self.assertEqual(migrate.apply(self.conn), ["001_init.sql", "002_faces.sql"])
+        self.assertEqual(migrate.apply(self.conn), ["001_init.sql", "002_faces.sql", "003_person_search.sql", "004_person_name.sql"])
         self.r = recorder.Recorder(self.conn, gap_s=10)
 
     def tearDown(self):

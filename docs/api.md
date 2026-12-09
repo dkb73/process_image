@@ -23,12 +23,49 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 | `/ws` | WebSocket | The main one. Video and commands go in, results come out | Events, per-frame JSON (on by default), and a camera's video when asked for |
 | `/config` | GET | What the page may rely on before it starts a session: video mode, uploads | JSON |
 | `/upload` | POST | Stores a video file on the server, so a session can play it as a camera | JSON with the file's id |
+| `/people` | POST | Adds a person: employee ID, name and a photo of the face | JSON with the person and the face's label |
 | `/presence` | GET | Who is in each camera and zone, second by second | JSON list, one record per camera and zone per second |
 | `/` | GET | The camera test page | HTML |
+| `/enroll` | GET | The same page with "Add a person": several faces of one person, stored while the head turns ([service.md](service.md#add-a-person-in-the-browser-enroll)) | HTML |
 | `/clips` | GET | Lists the test clips stored on the GPU machine | JSON list of file names |
 | `/clip/<name>` | GET | Sends one test clip | MP4 video |
 | `/healthz` | GET | Health probe: is the service process alive | Always 200 while it can answer |
 | `/readyz` | GET | Health probe: can the service do its job right now | 200 or 503, with the reason in JSON |
+
+## Person search
+
+`GET /people/<employee-id-or-name>` is served by the [separate read-only search process](recorder.md#person-search)
+at `http://127.0.0.1:8766` by default, not by the camera bridge. Percent-encode the ID or name as one path segment,
+for example `/people/Alex%20Ng`. An exact, case-sensitive employee ID wins. Otherwise, the service looks for a
+case-insensitive substring of the name. It does not pick a person when more than one name matches.
+
+Example `200` response:
+
+```json
+{
+  "person": {"employee_id": "E1001", "name": "Alex Ng"},
+  "last_seen": {"cam_id": "north-gate", "zone": "Entrance", "region": 2, "last_seen": "2026-12-07T09:14:30+05:30"},
+  "date": "2026-12-07",
+  "time_zone": "Asia/Kolkata",
+  "stays": [
+    {
+      "cam_id": "north-gate", "zone": "Entrance", "region": 2,
+      "first_seen": "2026-12-07T09:12:04+05:30", "last_seen": "2026-12-07T09:14:30+05:30"
+    }
+  ]
+}
+```
+
+- `last_seen` describes the latest **recorded** camera and zone, not a guarantee the person is still there.
+  It is `null` if the person has never been seen. `zone` is the site's room or area name (`null` if not set);
+  `region` is the in-camera zone number (`0` if outside any drawn zone).
+- `stays` is sorted by start time. It includes each stay overlapping today in the database session's time zone
+  (set by `TZ_SITE` for the supplied Compose database). A stay spanning midnight keeps its stored timestamps,
+  and a stay ending exactly at today's midnight does not count. Both the last-seen view and stays include any
+  saved recording sightings, as well as live sightings. `stays` is `[]` when nothing overlaps today.
+- `400`: invalid search or non-loopback HTTP host. `404`: no person found (`person_not_found`). `409`: name matches
+  multiple people (`ambiguous_name`); `matches` contains up to 20 names and employee IDs and `has_more` indicates
+  whether the list was capped. Retry with an exact ID. `503`: PostgreSQL could not answer (`database_unavailable`).
 
 ## How a session goes
 
@@ -53,7 +90,7 @@ To keep cameras running with nobody connected, give the service a camera list in
 Every frame of every camera comes back as one line of JSON:
 
 ```json
-{"cam":0,"seq":123,"ms":21.4,"det":1,"b":[[412.0,188.5,470.0,262.0,7,1,2,3],[905.5,301.0,948.0,355.5,9,1,-1,0]]}
+{"cam":0,"seq":123,"ms":21.4,"det":1,"b":[[412.0,188.5,470.0,262.0,7,1,2,3,0.71],[905.5,301.0,948.0,355.5,9,1,-1,0,0.31]]}
 ```
 
 Read it as: camera 0, frame 123, took 21.4 ms, the detector ran on this frame, and it shows two faces.
@@ -66,7 +103,7 @@ Read it as: camera 0, frame 123, took 21.4 ms, the detector ran on this frame, a
 | `det` | 0 or 1 | 1: the detector looked at this frame. 0: the boxes were filled in by the tracker from the frames around it |
 | `b` | list | One entry per face. Empty (`[]`) when there are no faces |
 
-Each face in `b` is a list of 8 numbers, always in this order:
+Each face in `b` is a list of 9 numbers, always in this order:
 
 | Position | Name | Meaning |
 |---|---|---|
@@ -76,9 +113,10 @@ Each face in `b` is a list of 8 numbers, always in this order:
 | 5 | `recognised` | 0: the face is new and has not been through recognition yet. 1: it has |
 | 6 | `label` | Who it is: the number the face was stored under (see `enroll`). -1 means not known |
 | 7 | `zone` | The zone the face is in (see `zones`). 0 means no zone |
+| 8 | `score` | How alike the face and the nearest stored face were at the last recognition: their cosine similarity, 1.00 for the same picture. A face is known when it reaches the recogniser's `match_thr` (0.58 for EdgeFace-S; `GET /readyz` shows it). 0 before the first recognition. Added 8 December 2026: a `fastpipe` built before that sends 8 numbers |
 
-So in the example, the first face is track 7, recognised as person 2, standing in zone 3. The second is track 9,
-recognised but not a known person, and in no zone.
+So in the example, the first face is track 7, recognised as person 2 with a score of 0.71, standing in zone 3. The
+second is track 9, recognised but not a known person (its nearest stored face scored 0.31), and in no zone.
 
 Things worth knowing when you use these numbers:
 
@@ -112,6 +150,7 @@ the connection stays open. A single message may be at most 64 MB; a larger one c
 |---|---|
 | `sources` | One entry per camera, in camera order (camera 0 first). A source is `null`, an RTSP address, or an object with an optional `id` and at most one of `url`, `clip`, `upload` (below). `null` is a camera you push video for (or attach later with `camera`). `id` is the name `GET /presence` reports as `CamID`; `{"id": ...}` alone is a pushed camera with a name |
 | `cams` | Used when there is no `sources`: the number of cameras, all pushed. With neither, the session has one pushed camera |
+| `record` | `false` keeps the session out of `GET /presence`, and its cameras out of `GET /readyz`, so the recorder writes nothing for it. `enroll_photo.py` and `POST /people` send it: a photo that is stored is not a visit. Default: recorded |
 | `zoom` | 0.2 to 1.0, default 1.0. Use 0.5 when faces fill the picture (a webcam at arm's length): the detector misses faces wider than about 400 px, so this shrinks the picture for the detector only |
 
 A session has 1 to 16 cameras (`FP_MAX_CAMS` raises that, up to 64). The number is fixed at `start`: to leave room,
@@ -241,6 +280,11 @@ with it, and results show `label` 2 wherever the comparison matches.
 | `cam`, `track` | The face to store, taken from a result |
 | `label` | The number to store it under, 0 to 299 |
 | `name` | Optional. The name `GET /presence` lists this person under, up to 60 characters. Without it they are `user_2`. It is also written beside the face in drawn video |
+| `person_name` | Optional, with `FP_DB`: the person's name for `people.name`, up to 200 characters, where `name` is the employee ID |
+| `combine` | Optional, `true`: this face joins the other faces sent with `combine` for the same `name` in this session. The first one makes the person's row. Each later one, sent under another free label, is not kept as a row of its own: the person's row becomes the mean of all their embeddings at length 1, the label sent is free again, and `enrolled` carries `into` (the person's row) and `combined` (how many faces are in it) |
+
+Several labels may also carry the same `name` without `combine`: they are then separate faces of one person, and a
+face is named after the nearest of them.
 
 The service answers with `enrolled`, or with `enroll_failed` if the person left before the face could be taken
 (8 seconds). Stored faces last until the pipeline stops, unless the service keeps them in a database:
@@ -589,6 +633,56 @@ not read, so a client that is still sending may see the connection reset instead
   (a playlist, for example) is not followed.
 - **There is no login.** Whoever can reach the port can fill the disk with up to 8 files of `FP_UPLOAD_MAX_MB`.
 
+## `POST /people`: a person from a photo
+
+Adds a person with one request: the employee ID, the name and a photo of the face. The body is the photo file, a
+JPEG or a PNG of at most 10 MB that shows one face.
+
+```bash
+curl -X POST http://127.0.0.1:8765/people -H 'X-FP-Upload: 1' \
+  -H 'X-FP-Employee-Id: E1001' -H 'X-FP-Person-Name: Alex%20Ng' --data-binary @alex.jpg
+```
+
+```json
+{"employee_id": "E1001", "name": "Alex Ng", "label": 0}
+```
+
+| Header | Meaning |
+|---|---|
+| `X-FP-Upload: 1` | Required, as for `/upload`: another site's page cannot send it |
+| `X-FP-Employee-Id` | 1 to 60 characters, percent-encoded UTF-8. It becomes `people.employee_id`, the name `/presence` reports |
+| `X-FP-Person-Name` | 1 to 200 characters, percent-encoded UTF-8. It becomes `people.name` |
+| `Content-Length` | The photo's size |
+
+`?largest=1` takes the largest face when the photo shows several.
+
+The service makes the photo into a four-second video with the `ffmpeg` program, plays it in a session of its own,
+stores the face the pipeline finds (as `enroll` does) and then writes the name. It takes about ten seconds. A person
+who exists already gets the new name and the new face. The face is recognised on the cameras from the next session
+on.
+
+| Status | When |
+|---|---|
+| 200 | The face is stored and the name is on its way to the database |
+| 400 | A header is missing or too long, or the body ended early |
+| 403 | No `X-FP-Upload: 1` |
+| 409 | The service runs a fixed camera list (`FP_CAMERAS`), or a session is running: stop it first |
+| 411, 413, 415 | No `Content-Length`; more than 10 MB; not a JPEG or PNG |
+| 422 | The photo is not used; `error` says why: no face, several faces, or the face is already stored under another name |
+| 503 | The face store is not ready (`FP_DB`, `FP_FACE_KEY`; see `/readyz`), or `ffmpeg` is not installed |
+
+- It needs migration `004_person_name.sql` (`fastpipe/recorder/migrate.py`). Without it the face is stored and the
+  name stays the employee ID; the service's log says that a name was not written.
+- The name is written after the answer, in order with the face. If the database goes away in between, it is written
+  when it is back.
+- The service has no login: whoever can reach the port can add a person.
+- **Tested** with the stand-in pipeline and PostgreSQL 17 on a Mac, 8 December 2026. On a Tesla T4 in the cloud the
+  same day, with the real pipeline, EdgeFace-S and PostgreSQL 17: a real photo (JPEG) was sent, the answer was 200
+  and the face was stored. The person was then named on a laptop webcam only part of the time: about 15 seconds on
+  one camera, then Unknown, the score staying near `match_thr`. **Not tested:** the image built from the Dockerfile
+  as it is now (the test image was an older image with `ffmpeg`, `psycopg` and these service files added), and
+  the session being left out of `GET /presence` on the real pipeline (`"record": false` was added after that run).
+
 ## `GET /config`: what the service can do
 
 Answers 200 with JSON, with no session needed. A page reads it when it loads, to know whether it may send `clip`
@@ -754,8 +848,9 @@ uses them and the full list of what was tested are in
   clear.
 - Up to 64 faces are detected per frame.
 - Up to 300 stored faces (`label` 0 to 299). They are forgotten when the pipeline stops, unless `FP_DB` is set.
-- With `FP_DB`: one face per person slot, taken from live video. There is no way yet to add a person from a photo
-  file, and the page has no button for `forget`.
+- With `FP_DB`: one face per person slot. A face is taken from live video, or from a photo file with
+  `fastpipe/service/enroll_photo.py` ([service.md](service.md#a-face-from-a-photo-file)). The page has no button
+  for `forget`.
 - The service has no login. By default it listens only on the machine's own loopback address, so it is reachable
   only from that machine or through an ssh tunnel (`start.sh` sets one up). `FP_HOST` changes the address; whoever
   can reach the port can run the pipeline and, with `FP_CAMERAS_EDIT`, change the camera list.

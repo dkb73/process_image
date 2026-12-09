@@ -46,13 +46,10 @@ figcaption { color: var(--muted); font-size: 14px; max-width: 86ch; }
 .d-in { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
 .d-new { fill: var(--new-bg); stroke: var(--new); stroke-width: 1.6; }
 .d-ext { fill: var(--panel); stroke: var(--fg); stroke-width: 1.2; }
-.d-todo { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 5 4; }
 .ln { stroke: var(--fg); stroke-width: 1.3; fill: none; }
 .ln-soft { stroke: var(--muted); stroke-width: 1; fill: none; }
 .ln-new { stroke: var(--new); stroke-width: 2; fill: none; }
-.ln-todo { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 5 4; }
 .ah-new { fill: var(--new); }
-.ah-muted { fill: var(--muted); }
 .t-h { font-size: 13px; font-weight: 600; fill: var(--fg); }
 .t-b { font-size: 12px; fill: var(--fg); }
 .t-m { font-size: 11.5px; fill: var(--muted); }
@@ -90,16 +87,15 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 <main class="wrap">
   <header>
     <h1>fastpipe architecture</h1>
-    <p class="lede">As of 7 December 2026. One thing changed: the video that goes out to a viewer now has the boxes, names and zones drawn into the picture on the GPU machine, so a browser only plays it. A video file can now be a camera too.</p>
+    <p class="lede">Video for a viewer has boxes, names and zones drawn into the picture on the GPU machine. A video file can be a camera too. Person search is a separate, read-only service that gets the last sighting and today's stays from PostgreSQL.</p>
   </header>
 
   <figure>
     <div class="scroll">
-      <svg class="diagram" viewBox="0 0 1340 740" role="img" aria-label="IP cameras send RTSP video straight to the pipeline on the GPU. The pipeline sends result lines and video pieces to the service and takes control lines from it. Clients talk only to the service. New: inside the pipeline a draw and encode step takes a copy of every decoded frame and the boxes of that frame, draws the boxes into the picture and encodes it, and those video pieces go to the service and on to the viewer. When a face is named, the pipeline hands the stored face to the service, which writes it encrypted to PostgreSQL, and at every start the service gives every stored face back to the pipeline. The recorder reads per-second records from the service and writes stays into the same database.">
+      <svg class="diagram" viewBox="0 0 1340 740" role="img" aria-label="IP cameras send RTSP video straight to the pipeline on the GPU. The pipeline sends result lines and video pieces to the camera service and takes control lines from it. Live clients talk to the camera service. Inside the pipeline a draw and encode step takes a copy of every decoded frame and the boxes of that frame, draws the boxes into the picture and encodes it, and those video pieces go to the service and on to the viewer. When a face is named, the pipeline hands the stored face to the service, which writes it encrypted to PostgreSQL, and at every start the service gives every stored face back to the pipeline. The recorder reads per-second records from the camera service and writes stays into the same database. The person search HTTP service reads last sightings and stays from PostgreSQL.">
         <defs>
           <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
           <marker id="ahn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="ah-new" d="M0 0L10 5L0 10z"/></marker>
-          <marker id="ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah-muted" d="M0 0L10 5L0 10z"/></marker>
         </defs>
 
         <!-- legend -->
@@ -205,7 +201,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <rect class="d-svc" x="262" y="450" width="596" height="256" rx="8"/>
         <text class="t-h" x="282" y="476">Service</text>
         <text class="t-code" x="340" y="476">bridge.py</text>
-        <text class="t-m" x="282" y="496">Python. The only thing a client talks to. Port 8765, no login.</text>
+        <text class="t-m" x="282" y="496">Python. The live client API. Port 8765, no login.</text>
 
         <rect class="d-in" x="282" y="514" width="124" height="78" rx="6"/>
         <text class="t-h" x="344" y="536" text-anchor="middle">Session</text>
@@ -244,7 +240,7 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <!-- database side -->
         <rect class="d-ext" x="1000" y="330" width="320" height="204" rx="6"/>
         <text class="t-h" x="1020" y="356">PostgreSQL</text>
-        <text class="t-m" x="1100" y="356">one database for both jobs</text>
+        <text class="t-m" x="1100" y="356">stores faces and sighting history</text>
         <text class="t-code" x="1020" y="384">people  cameras  users</text>
         <text class="t-code" x="1020" y="404">face_templates</text>
         <text class="t-m" x="1130" y="404">embedding + picture, encrypted</text>
@@ -253,7 +249,8 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-code" x="1020" y="464">audit_log</text>
         <text class="t-m" x="1094" y="464">written by triggers, no faces</text>
         <text class="t-m" x="1020" y="492">views: last seen, attendance, time per zone</text>
-        <text class="t-m" x="1020" y="512">roles: fp_service, fp_recorder, fp_app</text>
+        <text class="t-m" x="1020" y="507">roles: fp_service, fp_recorder, fp_app</text>
+        <text class="t-m" x="1020" y="522">read-only role: fp_person_search</text>
 
         <rect class="d-ext" x="1000" y="606" width="320" height="84" rx="6"/>
         <text class="t-h" x="1020" y="632">Recorder</text>
@@ -265,9 +262,9 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <text class="t-h" x="1075" y="224" text-anchor="middle">Backup</text>
         <text class="t-m" x="1075" y="244" text-anchor="middle">daily dump, kept 14 days</text>
 
-        <rect class="d-todo" x="1170" y="200" width="150" height="64" rx="6"/>
-        <text class="t-h" x="1245" y="224" text-anchor="middle">Dashboard</text>
-        <text class="t-m" x="1245" y="244" text-anchor="middle">not built yet</text>
+        <rect class="d-ext" x="1170" y="200" width="150" height="64" rx="6"/>
+        <text class="t-h" x="1245" y="224" text-anchor="middle">Person search</text>
+        <text class="t-m" x="1245" y="244" text-anchor="middle">local GET /people/…</text>
 
         <!-- stored faces: store and load -->
         <path class="ln" d="M838 540 H930 V392 H997" marker-end="url(#ah)"/>
@@ -286,11 +283,11 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
 
         <line class="ln" x1="1075" y1="330" x2="1075" y2="267" marker-end="url(#ah)"/>
         <text class="t-m" x="1083" y="302">dump</text>
-        <line class="ln-todo" x1="1245" y1="330" x2="1245" y2="267" marker-end="url(#ahm)"/>
-        <text class="t-m" x="1253" y="302">reads</text>
+        <line class="ln" x1="1245" y1="330" x2="1245" y2="267" marker-end="url(#ah)"/>
+        <text class="t-m" x="1253" y="302">read-only</text>
       </svg>
     </div>
-    <figcaption>The whole system. Video goes from the cameras straight into the GPU pipeline; clients only ever reach the service. The green path is new: for a camera somebody watches, a copy of every decoded frame gets the boxes of that same frame drawn into it and is encoded again on the GPU, so the viewer only plays video.</figcaption>
+    <figcaption>The whole system. IP camera video goes straight into the GPU pipeline; live clients talk to the camera service. The green path shows annotated video for watched cameras. Person search uses its own HTTP process and reads the recorder's history, not the live pipeline.</figcaption>
   </figure>
 
   <section>
@@ -516,15 +513,15 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       <div class="body">
         <p><span class="lbl">Why it is there.</span> Two things have to outlive the service: the history of who was where, and the faces it knows. One database holds both, so a person is a single row that both sides point at.</p>
         <p><span class="lbl">What it does.</span> <code>people</code> is keyed by <code>employee_id</code>, the name given with <code>enroll</code>. <code>face_templates</code> holds the encrypted faces. <code>sightings</code> has one row per stay; <code>unknown_visits</code> and <code>camera_events</code> sit beside it. Views answer the usual questions: last seen, attendance per day, time per zone. Triggers write every change into <code>audit_log</code>, without faces, passwords or camera addresses.</p>
-        <p>Each program logs in with a role that allows only its own job. <code>fp_service</code> may add a person and read, add and delete faces. <code>fp_recorder</code> may write stays. <code>fp_app</code> is for the dashboard.</p>
-        <p><span class="lbl">Why this choice.</span> It came with the recorder (pull request 7), and the reason was not written down then. What the design relies on is built into PostgreSQL: roles that limit each program, triggers for the audit log, views for the reports, and pgcrypto for the faces. Several programs use it at once: the service, the recorder and, later, the dashboard.</p>
+        <p>Each program logs in with a role that allows only its own job. <code>fp_service</code> may add a person, set a person's name, and read, add and delete faces. <code>fp_recorder</code> may write stays. <code>fp_person_search</code> reads only lookup fields. <code>fp_app</code> is for the dashboard.</p>
+        <p><span class="lbl">Why this choice.</span> It came with the recorder (pull request 7), and the reason was not written down then. What the design relies on is built into PostgreSQL: roles that limit each program, triggers for the audit log, views for the reports, and pgcrypto for the faces. The camera service, recorder and search can use it at once.</p>
       </div>
     </div>
     <div class="piece">
       <div class="name"><h3>Migrations</h3><span class="path">migrate.py, migrations/</span></div>
       <div class="body">
         <p><span class="lbl">Why it is there.</span> The tables will change, and every database has to end up the same.</p>
-        <p><span class="lbl">What it does.</span> Numbered SQL files, each run once and written down. <code>001_init.sql</code> makes the tables, views, triggers and roles. <code>002_faces.sql</code> adds what the stored faces need: the gallery row number, the encrypted picture, pgcrypto and the role <code>fp_service</code>.</p>
+        <p><span class="lbl">What it does.</span> Numbered SQL files, each run once and written down. <code>001_init.sql</code> makes the tables, views, triggers and roles. <code>002_faces.sql</code> adds what the stored faces need: the gallery row number, the encrypted picture, pgcrypto and the role <code>fp_service</code>. <code>003_person_search.sql</code> adds the read-only search role. <code>004_person_name.sql</code> lets the service set a person's name.</p>
         <p><span class="lbl">Why this choice.</span> Plain SQL files and a short script, not a migration framework: one thing less to install, and the file is exactly what runs. A file that has been run is never edited; a change is a new file with the next number.</p>
       </div>
     </div>
@@ -535,6 +532,15 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <p><span class="lbl">What it does.</span> Every 2 seconds it reads <code>GET /presence</code> and turns the per-second records into stays: a second within 60 seconds of the same person, camera and zone extends the row, and a longer gap starts a new one. It also notes each change of a camera's state. It is its own process on purpose: when it or the database is down the cameras keep running, and after less than 600 seconds down it has lost nothing.</p>
         <p><span class="lbl">Why this choice.</span> It reads <code>GET /presence</code> over HTTP, not the pipeline's result lines, so it needs nothing from the service but an endpoint that was already there, and it can run on another machine. The price: it has no track IDs and no pictures. It writes stays, not a row per second, because a name drops out for a few seconds all the time, and a row per second would be over a million rows a day with 16 cameras.</p>
         <p class="limit"><span class="lbl">Limit.</span> It is only as good as the recognition: a face the pipeline does not recognise is counted as an unknown face.</p>
+      </div>
+    </div>
+    <div class="piece">
+      <div class="name"><h3>Person search</h3><span class="path">person_search.py</span></div>
+      <div class="body">
+        <p><span class="lbl">Why it is there.</span> To look up where someone was last seen and what cameras saw them today without writing SQL.</p>
+        <p><span class="lbl">What it does.</span> <code>GET /people/&lt;employee-id-or-name&gt;</code> returns the last camera, site zone, in-camera region and timestamp from <code>person_last_seen</code>, plus stays from <code>sightings</code> that overlap today in the database time zone.</p>
+        <p><span class="lbl">Why this choice.</span> A separate Python process needs no GPU and can serve saved history even when the camera service is down. It uses the existing tables and view, and its login cannot write or read camera URLs, snapshots, or faces.</p>
+        <p class="limit"><span class="lbl">Limit.</span> The last sighting does not prove the person is still there. The API listens on loopback only and has no user login or search page.</p>
       </div>
     </div>
     <div class="piece">
@@ -576,8 +582,8 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
         <thead><tr><th>Folder</th><th>Holds</th></tr></thead>
         <tbody>
           <tr><td><code>fastpipe/src</code>, <code>setup</code></td><td>The pipeline, its build file and the scripts that build the engines</td></tr>
-          <tr><td><code>fastpipe/service</code></td><td><code>bridge.py</code>, <code>presence.py</code>, <code>faces.py</code>, <code>index.html</code></td></tr>
-          <tr><td><code>fastpipe/recorder</code></td><td><code>recorder.py</code>, <code>migrate.py</code>, <code>migrations/</code>, <code>requirements.txt</code></td></tr>
+          <tr><td><code>fastpipe/service</code></td><td><code>bridge.py</code>, <code>presence.py</code>, <code>faces.py</code>, <code>enroll_photo.py</code>, <code>index.html</code></td></tr>
+          <tr><td><code>fastpipe/recorder</code></td><td><code>recorder.py</code>, <code>person_search.py</code>, <code>migrate.py</code>, <code>migrations/</code>, <code>requirements.txt</code></td></tr>
           <tr><td><code>fastpipe-dev</code></td><td>Tests, start scripts, Docker files, the detector's model file, the model comparison, measuring scripts</td></tr>
           <tr><td><code>docs</code></td><td>Every document</td></tr>
         </tbody>
@@ -599,6 +605,11 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
     <p><span class="lbl">Tested before, not repeated.</span> Stored faces on a T4, 6 December 2026, with one stand-in camera: a face was named and stored, came back after the service and the pipeline were both restarted, came back again after the pipeline was killed, and was then forgotten. The recorder ran beside it on the same database.</p>
     <p><span class="lbl">Tested, optional frame results.</span> A viewer of the stand-in pipeline turned results off
       and received drawn video chunks on the same WebSocket without per-frame JSON.</p>
+    <p><span class="lbl">Tested, person search.</span> HTTP lookups against a disposable PostgreSQL 17 database:
+      employee ID, name, ambiguous results, stays crossing midnight in Asia/Kolkata, and read-only role permissions.</p>
+    <p><span class="lbl">Tested, face from a photo file.</span> <code>enroll_photo.py</code> against the stand-in pipeline on a Mac, 8 December 2026: the photo is made into a video, uploaded, and stored with the page's <code>enroll</code> command. <code>POST /people</code> (employee ID, name and photo in one request) with the stand-in pipeline and PostgreSQL 17: the face and the name are stored, a second request replaces the name, a face known under another name is refused, and the photo's session leaves no record in <code>/presence</code>. On a Tesla T4 the same day, <code>POST /people</code> with a real photo and the real pipeline stored the face; the person was then named on a laptop webcam only part of the time. Not in the image built from the Dockerfile as it is now.</p>
+    <p><span class="lbl">Add a person in the browser.</span> <code>/enroll</code> is the camera page with one more panel: it takes up to 8 faces of one person while the head turns, and the service keeps their mean, at length 1, as the person's one gallery row. Tested against the stand-in pipeline and PostgreSQL. On the T4 the panel took 8 faces each for two people in Chrome, with the page from before the faces were combined; the combined row was not tried in a browser, and whether it raises the match rate is not measured.</p>
+    <p><span class="lbl">Match score.</span> Each box carries the cosine similarity of its last recognition (ninth number), and the page and the drawn video show it beside the name. Added 8 December 2026. The page showed it on the T4; the text in the drawn video was not looked at.</p>
     <p><span class="lbl">Not tested.</span></p>
     <ul class="plain">
       <li>Per-viewer frame-result filtering with a real GPU, browser or PostgreSQL recorder.</li>
@@ -606,14 +617,13 @@ ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column;
       <li>More than 32 watched cameras: where the encoder runs out is not known. More than three cameras with drawn video through the service, more than one viewer, and an H.265 camera with drawn video.</li>
       <li>A browser other than Chrome on a Mac.</li>
       <li>The laptop's GPU, where the driver limits how many encoder sessions may be open at once, and the laptop's start scripts since the move.</li>
-      <li>The Docker image rebuilt with the current service files in it. The image built from this pipeline code ran with the current service folder mounted over its own.</li>
-      <li>The stored-faces and recorder tests after this change, which need a database.</li>
-      <li>More than one stored face on the GPU, and a database on another machine.</li>
+      <li>The Docker image with <code>python3-psycopg</code> in it. On 8 December 2026 the image was built on a T4 from the Dockerfile before that package was added, and the service ran in it with the package added as a layer on top.</li>
+      <li>A database on another machine. More than 116 stored faces on the GPU (16 real and 100 random rows, 8 December 2026: the time per frame did not change).</li>
+      <li>Person search against an existing site database or through an authenticated dashboard.</li>
     </ul>
     <p><span class="lbl">Not built.</span></p>
     <ul class="plain">
-      <li>The dashboard. Its tables, views and role are ready.</li>
-      <li>Adding a person from a photo file.</li>
+      <li>The dashboard and its person search page. The read-only search API is separate.</li>
       <li>A <code>forget</code> button in the page, a way to change the face key, and a login for the service.</li>
     </ul>
   </section>

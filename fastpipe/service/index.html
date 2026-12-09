@@ -68,6 +68,9 @@
   #camid { width: 14em; }
   #camurl { flex: 1; min-width: 220px; }
   #list .hint { margin-top: 8px; max-width: 90ch; }
+  #guided { margin: 16px 20px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  #guided .hint { margin-top: 8px; max-width: 90ch; }
+  #gid { width: 16em; } #gname { width: 16em; }
 </style>
 </head>
 <body>
@@ -96,6 +99,17 @@
     <button class="primary" type="submit">Add camera</button>
   </form>
   <div class="hint">The list is saved in one file on the GPU machine and read again when the service starts. Adding or removing a camera starts the pipeline again: results pause for about 10 seconds and names given to faces are lost. An address is not shown again once it is added.</div>
+</section>
+<section id="guided" hidden>
+  <h2>Add a person</h2>
+  <form id="gform" class="row">
+    <input id="gid" type="text" maxlength="60" placeholder="Employee ID, for example E1001" aria-label="Employee ID" autocomplete="off" required>
+    <input id="gname" type="text" maxlength="200" placeholder="Name" aria-label="Name" autocomplete="off">
+    <button id="gbegin" class="primary" type="submit">Begin</button>
+    <button id="gdone" type="button" hidden>Finish</button>
+    <span id="gsay" class="hint"></span>
+  </form>
+  <div class="hint">Start the pipeline with a camera, sit alone in front of it and press Begin. Look at the camera, then turn your head slowly in a circle: left, up, right, down. A face is taken each time yours looks different enough from what is stored so far, up to 8, and they are combined into one. Faces stored for this employee ID before are replaced.</div>
 </section>
 <main id="cams"></main>
 <div id="toast" role="status"></div>
@@ -894,9 +908,10 @@ class Panel {
       c.strokeStyle = col;
       c.lineWidth = 2 * dpr;
       c.strokeRect(b[0] * k, b[1] * k, (b[2] - b[0]) * k, (b[3] - b[1]) * k);
-      const label = `#${b[4]} ${this.nameOf(b)}${z ? ' · ' + z.name : ''}`;
+      const label = `#${b[4]} ${this.nameOf(b)}${this.scoreOf(b) && ' ' + this.scoreOf(b)}${z ? ' · ' + z.name : ''}`;
       this.tag(label, b[0] * k, b[1] * k - 17 * dpr, col, z ? '#fff' : '#000');
     }
+    if (GUIDE.on && GUIDE.panel === this) guideStep(this, boxes, now, c, k, dpr);
     if (now - this.lastList > 250) {
       this.lastList = now;
       this.el.querySelectorAll('.count').forEach((el) => { el.textContent = counts.get(+el.dataset.zone) || 0; });
@@ -918,15 +933,18 @@ class Panel {
     if (b[6] < 0) return 'Unknown';
     return names.get(b[6]) || 'Person ' + b[6];
   }
+  scoreOf(b) {                                                // cosine similarity to the nearest stored face
+    return b[5] && b[8] > 0 ? b[8].toFixed(2) : '';
+  }
   renderPeople(boxes) {
     const div = $('.people', this.el);
     if (!this.sending) { div.innerHTML = '<div class="none">Start the pipeline to see people here.</div>'; return; }
     if (!boxes.length) { div.innerHTML = '<div class="none">Nobody in view.</div>'; return; }
     const rows = [...boxes].sort((a, b) => a[4] - b[4]).map((b) => {
       const z = this.zoneOf(b[7]);
-      return `<tr><td>#${b[4]}</td><td>${esc(this.nameOf(b))}</td><td>${z ? `<span class="chip" style="display:inline-block;background:${z.color}"></span> ${esc(z.name)}` : '<span class="none">No zone</span>'}</td></tr>`;
+      return `<tr><td>#${b[4]}</td><td>${esc(this.nameOf(b))}</td><td>${this.scoreOf(b) || '–'}</td><td>${z ? `<span class="chip" style="display:inline-block;background:${z.color}"></span> ${esc(z.name)}` : '<span class="none">No zone</span>'}</td></tr>`;
     });
-    div.innerHTML = `<table><thead><tr><th>ID</th><th>Name</th><th>Zone</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+    div.innerHTML = `<table><thead><tr><th>ID</th><th>Name</th><th>Score</th><th>Zone</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
   }
   tickStats() {
     this.fpsSent = this.sentN; this.fpsRes = this.resN;
@@ -1003,12 +1021,86 @@ function connect() {
       $('#camid').value = ''; $('#camurl').value = '';
       toast(m.cams ? `Saved. The list holds ${m.cams} camera${m.cams > 1 ? 's' : ''}; the pipeline is starting with it.` : 'Saved. The list is empty.', 6000);
     }
+    else if (GUIDE.on && (m.event === 'enrolled' || m.event === 'enroll_failed') && m.label === GUIDE.pending) guideAnswer(m);
     else if (m.event === 'enrolled') toast('Saved ' + (names.get(m.label) || 'face') + '. The name appears within a second.');
     else if (m.event === 'enroll_failed') toast('Could not save that face: the person left the view. Try again.');
     else if (m.event === 'log') $('#note').textContent = m.line.replace(/^\[[^\]]*\]\s*/, '').slice(0, 90);
   };
 }
 let active = [];
+
+// ---------- Add a person (/enroll): several faces of one person, taken while the head turns, kept as one.
+// The service combines them: the person's gallery row is the mean of the embeddings of all their faces, at length
+// 1, so one dot product with it compares a face with the person as seen from every side that was taken. Each
+// further face is sent under a spare label ("combine": true); the service folds it into the person's row and
+// empties the spare one. A further face is taken when the face in view scores under G_NEW against the row (it adds
+// something) and over G_FLOOR (it is still a clear face, not a hand or a blur).
+// ponytail: no head-angle estimate, the score says "different enough"; landmarks would say which side is missing
+const G_ROWS = 8, G_NEW = 0.70, G_FLOOR = 0.30, G_GAP_MS = 1200, G_MAX_MS = 60000;
+const GUIDE = { on: false, id: '', person: '', panel: null, label: -1, spare: -1, n: 0, pending: -1, last: 0, t0: 0, say: '' };
+function guideSay(text) { GUIDE.say = text; $('#gsay').textContent = text; }
+function guideBegin() {
+  const id = $('#gid').value.trim(), person = $('#gname').value.trim();
+  if (!id) return;
+  const panel = panels.find((p) => p.sending && p.pipe >= 0);
+  if (state !== 'running' || !panel) { toast('Start the pipeline with a camera first.'); return; }
+  for (const [l, n] of [...names]) if (n === id) { ws.send(JSON.stringify({ op: 'forget', label: l })); names.delete(l); }
+  Object.assign(GUIDE, { on: true, id, person, panel, label: -1, spare: -1, n: 0, pending: -1, last: 0, t0: performance.now() });
+  $('#gdone').hidden = false; $('#gbegin').disabled = true;
+  guideSay('Look at the camera.');
+}
+function guideEnd(why) {
+  if (!GUIDE.on) return;
+  GUIDE.on = false;
+  $('#gdone').hidden = true; $('#gbegin').disabled = false;
+  const n = GUIDE.n;
+  guideSay(n ? `${GUIDE.id}: stored from ${n} face${n > 1 ? 's' : ''}${why ? ' (' + why + ')' : ''}.` : `Nothing stored${why ? ': ' + why : ''}.`);
+}
+function guideAnswer(m) {
+  if (m.event === 'enrolled') {
+    GUIDE.n++; GUIDE.last = performance.now();
+    if (GUIDE.label < 0) GUIDE.label = m.label; else GUIDE.spare = m.label;
+  } else if (GUIDE.label < 0) names.delete(m.label);
+  GUIDE.pending = -1;
+  if (GUIDE.n >= G_ROWS) guideEnd('');
+}
+function guideStep(p, boxes, now, c, k, dpr) {
+  const n = GUIDE.n;
+  if (now - GUIDE.t0 > G_MAX_MS) { guideEnd('time is up'); return; }
+  if (boxes.length !== 1) guideSay(boxes.length ? 'One person only, please.' : 'No face in view.');
+  else {
+    const b = boxes[0], mine = b[6] < 0 || b[6] === GUIDE.label || b[6] === GUIDE.spare || b[6] === GUIDE.pending;
+    // the ring around the face: one segment per face taken
+    const cx = (b[0] + b[2]) / 2 * k, cy = (b[1] + b[3]) / 2 * k, r = Math.max(b[2] - b[0], b[3] - b[1]) * 0.85 * k;
+    c.lineWidth = 6 * dpr;
+    for (let s = 0; s < G_ROWS; s++) {
+      c.strokeStyle = s < n ? '#22a565' : 'rgba(255,255,255,.35)';
+      c.beginPath();
+      c.arc(cx, cy, r, -Math.PI / 2 + (s + 0.08) * 2 * Math.PI / G_ROWS, -Math.PI / 2 + (s + 0.92) * 2 * Math.PI / G_ROWS);
+      c.stroke();
+    }
+    if (!mine) guideSay('This face is already stored under another name.');
+    else if (GUIDE.pending >= 0) guideSay('Storing…');
+    else if (!b[5]) guideSay('Hold still…');
+    else if (n && !(b[8] > G_FLOOR && b[8] < G_NEW && now - GUIDE.last > G_GAP_MS)) guideSay(`${n} of ${G_ROWS}. Turn your head slowly: left, up, right, down.`);
+    else {
+      let label = 0;
+      while (names.has(label)) label++;                       // the person's row first, then a spare one each time
+      if (label >= 300) { guideEnd('the name list is full'); return; }
+      if (!n) names.set(label, GUIDE.id);
+      GUIDE.pending = label;
+      const msg = { op: 'enroll', cam: p.pipe, track: b[4], label, name: GUIDE.id, combine: true };
+      if (!n && GUIDE.person) msg.person_name = GUIDE.person;
+      ws.send(JSON.stringify(msg));
+    }
+  }
+  if (GUIDE.on) p.tag(GUIDE.say, 8 * dpr, 8 * dpr, '#000', '#fff');
+}
+if (location.pathname === '/enroll') {
+  $('#guided').hidden = false;
+  $('#gform').onsubmit = (e) => { e.preventDefault(); guideBegin(); };
+  $('#gdone').onclick = () => guideEnd('');
+}
 // The service reads a fixed list of cameras by itself (FP_CAMERAS): show them, with the zones and names it holds.
 function onSession(m) {
   if (!m.standing) return;
@@ -1099,6 +1191,7 @@ async function onReady(m) {
   $('#note').textContent = '';
 }
 function localStop() {
+  guideEnd('the pipeline stopped');
   state = 'idle';
   panels.forEach((p) => { if (p.fixed) { p.fixed = false; p.sel.disabled = false; p.fillSources(); $('.empty', p.el).hidden = false; } p.el.hidden = false; });
   $('#start').hidden = false;

@@ -58,7 +58,7 @@ RUN case "${TENSORRT}" in host|bundled) ;; *) echo "TENSORRT must be host or bun
       > /etc/apt/preferences.d/tensorrt \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      python3 tini \
+      python3 python3-psycopg tini ffmpeg \
       libavformat60 libavcodec60 libavutil58 \
  && if [ "${TENSORRT}" = bundled ]; then \
       apt-get install -y --no-install-recommends libnvinfer10 libnvinfer-plugin10 libnvonnxparsers10 libnvinfer-bin \
@@ -75,6 +75,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin fastpipe \
 COPY --from=build /src/fastpipe/build/fastpipe /opt/fastpipe/build/fastpipe
 COPY fastpipe/setup/build_engines.sh /opt/fastpipe/setup/build_engines.sh
 COPY fastpipe/service/bridge.py fastpipe/service/presence.py fastpipe/service/faces.py fastpipe/service/index.html \
+     fastpipe/service/enroll_photo.py \
      /opt/fastpipe/service/
 COPY fastpipe-dev/deploy/entrypoint.sh fastpipe-dev/deploy/healthcheck.py /opt/fastpipe-deploy/
 # A separate chmod, not COPY --chmod: that flag needs BuildKit, and this file should also build with Docker's older

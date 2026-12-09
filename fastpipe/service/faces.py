@@ -88,6 +88,11 @@ class Faces:
         self._put(("save", label, name, row, png(rgb, w, h) if rgb else None, w, h))
         return True
 
+    def person(self, employee_id, name):
+        """The person with this employee ID is called `name` (POST /people). Needs migration 004."""
+        if self.state not in ("no key", "wrong key"):
+            self._put(("person", employee_id, name))
+
     def forget(self, label):
         """The face in gallery row `label` is not to be given to fastpipe again."""
         with self.lock:
@@ -135,8 +140,12 @@ class Faces:
                 elif job is not None and conn is not None and not isinstance(
                         e, (psycopg.OperationalError, psycopg.InterfaceError)):
                     # the database answered and refused this one write: waiting will not change that
-                    self.log(f"[faces] the face for label {job[1]} was not written: {type(e).__name__}: "
-                             f"{str(e).strip()[:200]}")
+                    if job[0] == "person":      # no name and no ID in the log
+                        self.log(f"[faces] a person's name was not written: {type(e).__name__} "
+                                 "(fastpipe/recorder/migrate.py brings the database up to date)")
+                    else:
+                        self.log(f"[faces] the face for label {job[1]} was not written: {type(e).__name__}: "
+                                 f"{str(e).strip()[:200]}")
                     job = None
                     self.dropped += 1
                     continue
@@ -197,6 +206,10 @@ class Faces:
     def _write(self, conn, job):
         if job[0] == "forget":
             conn.execute("DELETE FROM face_templates WHERE model = %s AND label = %s", (self.model, job[1]))
+            return
+        if job[0] == "person":
+            conn.execute("INSERT INTO people (employee_id, name) VALUES (%s, %s) "
+                         "ON CONFLICT (employee_id) DO UPDATE SET name = EXCLUDED.name", job[1:])
             return
         _, label, name, row, picture, w, h = job
         enc = sql.SQL("{}.pgp_sym_encrypt_bytea(%s::bytea, %s::text, 'cipher-algo=aes256, compress-algo=0')") \
