@@ -1,3 +1,3 @@
-- [GitHub publishing](github-publishing.md) — fastpipe, fastpipe-dev and docs go to public repo patelchaitany/process_image by branch + PR; what must stay out
+- [GitHub publishing](github-publishing.md) — the project folder is a git clone of public repo patelchaitany/process_image (since 2026-12-07); publish by branch + PR; what must stay out
 - [Folders, not loose files](folders-not-loose-files.md) — three folders only: docs/, fastpipe/ (main code: pipeline, service, recorder), fastpipe-dev/ (everything else, by purpose)
 - [Laptop WSL crashes](laptop-wsl-crashes.md) — full C: drive kills WSL under load; guard loop, systemd-run, find the laptop by its ssh key
