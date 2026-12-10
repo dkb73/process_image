@@ -1,4 +1,4 @@
-"""GET: the page, the clips, /config, /presence and the two probes."""
+"""GET: the page, the dashboard, the clips, /config, /presence and the two probes."""
 import json
 import os
 import re
@@ -36,6 +36,20 @@ class GetRoutes:
             return self._json(200, presence.records(since, q.get("cam", [None])[0], q.get("zone", [None])[0]))
         if path in ("/", "/index.html", "/enroll"):       # /enroll: the same page, with "Add a person" open
             return self._file(os.path.join(HERE, "index.html"), "text/html; charset=utf-8")
+        if path == "/dashboard" or path.startswith("/dashboard/"):
+            rel = path[len("/dashboard"):].lstrip("/") or "index.html"
+            if rel != os.path.basename(rel) or ".." in rel:
+                return self.send_error(404)
+            dash_dir = os.path.join(HERE, "dashboard")
+            full = os.path.realpath(os.path.join(dash_dir, rel))
+            if not full.startswith(os.path.realpath(dash_dir) + os.sep) and full != os.path.realpath(dash_dir):
+                return self.send_error(404)
+            if not os.path.isfile(full):
+                return self.send_error(404)
+            types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                     ".js": "text/javascript; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}
+            ext = os.path.splitext(rel)[1].lower()
+            return self._file(full, types.get(ext, "application/octet-stream"))
         if path == "/clips":
             try:
                 names = sorted(n for n in os.listdir(CLIPS) if re.fullmatch(r"[A-Za-z0-9_.-]+\.mp4", n))

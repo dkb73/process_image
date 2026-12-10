@@ -22,7 +22,7 @@ health/     gpu.py        is a GPU visible (nvidia-smi)
             readiness.py  GET /readyz: every check, and the state of the session
 web/        handler.py    the HTTP handler, made of the routes below
             replies.py    a file or JSON as the answer
-            pages.py      GET: the page, /clips, /config, /presence, the probes
+            pages.py      GET: the page, the dashboard, /clips, /config, /presence, the probes
             posts.py      POST /upload
             people.py     POST /people
             ws_route.py   GET /ws: one client, from connect to disconnect

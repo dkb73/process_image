@@ -5,6 +5,7 @@ Browser --WebSocket--> bridge --one pipe per camera--> fastpipe --stdout JSON li
 IP camera --RTSP--> fastpipe (the bridge only passes the address on)
 
   GET /            the test page (index.html)
+  GET /dashboard/  operator dashboard (dashboard/index.html and static assets)
   GET /enroll      the same page with "Add a person": several faces of one person, taken while the head turns
   GET /clips       JSON list of test clips on the laptop
   GET /clip/<name> one test clip (byte ranges supported)

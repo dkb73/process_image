@@ -1,0 +1,17 @@
+{
+  "name": "fastpipe-agent-tools",
+  "private": true,
+  "scripts": {
+    "build:dashboard": "node build-dashboard.mjs"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "^0.7.21",
+    "@astryxdesign/core": "^0.7.22",
+    "@astryxdesign/theme-neutral": "^0.7.22",
+    "@stylexjs/stylex": "^0.19.2",
+    "esbuild-wasm": "0.28.2",
+    "lucide-react": "^1.89.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}
