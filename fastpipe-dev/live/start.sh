@@ -23,7 +23,9 @@ set -e
 SVC="$DIR/../../fastpipe/service"
 ssh "${OPTS[@]}" "$LUSER@$LAPTOP" "if not exist E:\\bench\\fastpipe-dev\\live mkdir E:\\bench\\fastpipe-dev\\live"
 ssh "${OPTS[@]}" "$LUSER@$LAPTOP" "if not exist E:\\bench\\fastpipe\\service mkdir E:\\bench\\fastpipe\\service"
-scp -q "${OPTS[@]}" "$SVC/bridge.py" "$SVC/presence.py" "$SVC/faces.py" "$SVC/index.html" "$LUSER@$LAPTOP:E:/bench/fastpipe/service/"
+# -r: bridge.py, presence.py and faces.py each have their parts in a folder beside them
+scp -q -r "${OPTS[@]}" "$SVC/bridge.py" "$SVC/presence.py" "$SVC/faces.py" "$SVC/index.html" \
+  "$SVC/bridge_parts" "$SVC/presence_parts" "$SVC/faces_parts" "$LUSER@$LAPTOP:E:/bench/fastpipe/service/"
 scp -q "${OPTS[@]}" "$DIR/wsl_run.sh" "$LUSER@$LAPTOP:E:/bench/fastpipe-dev/live/"
 echo "Page: http://localhost:$PORT   (Ctrl-C to stop)"
 # the page needs Chrome's video encoder; fall back to the default browser if Chrome is not installed

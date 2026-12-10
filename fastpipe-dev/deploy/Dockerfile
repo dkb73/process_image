@@ -77,6 +77,11 @@ COPY fastpipe/setup/build_engines.sh /opt/fastpipe/setup/build_engines.sh
 COPY fastpipe/service/bridge.py fastpipe/service/presence.py fastpipe/service/faces.py fastpipe/service/index.html \
      fastpipe/service/enroll_photo.py \
      /opt/fastpipe/service/
+# the parts of those four Python files: one folder each (a folder is copied by a line of its own)
+COPY fastpipe/service/bridge_parts /opt/fastpipe/service/bridge_parts
+COPY fastpipe/service/presence_parts /opt/fastpipe/service/presence_parts
+COPY fastpipe/service/faces_parts /opt/fastpipe/service/faces_parts
+COPY fastpipe/service/enroll_photo_parts /opt/fastpipe/service/enroll_photo_parts
 COPY fastpipe-dev/deploy/entrypoint.sh fastpipe-dev/deploy/healthcheck.py /opt/fastpipe-deploy/
 # A separate chmod, not COPY --chmod: that flag needs BuildKit, and this file should also build with Docker's older
 # builder (the one a plain docker.io install has, without the buildx plugin).

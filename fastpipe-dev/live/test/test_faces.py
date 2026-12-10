@@ -31,7 +31,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "fastpipe", "recorder"))      # migrate.py
 import fake_fastpipe as fake  # noqa: E402
-from test_bridge import GATE, LOBBY, Bridge, bridge, event, result, until  # noqa: E402
+from test_bridge import GATE, LOBBY, Bridge, event, result, until  # noqa: E402
+from bridge_parts.sessions.enroll import combine  # noqa: E402
 
 DB = os.environ.get("FP_TEST_DB", "postgresql://postgres:postgres@127.0.0.1:5432/fastpipe")
 KEY = "a key for the tests"
@@ -480,11 +481,11 @@ class SeveralFaces(WithDatabase):
     def test_combine(self):
         one = struct.pack("<512e", *([1.0] + [0.0] * 511))
         two = struct.pack("<512e", *([0.0, 1.0] + [0.0] * 510))
-        mean = struct.unpack("<512e", bridge.combine([one, two]))
+        mean = struct.unpack("<512e", combine([one, two]))
         self.assertAlmostEqual(mean[0], 0.5 ** 0.5, places=3)
         self.assertAlmostEqual(sum(v * v for v in mean), 1.0, places=3)     # length 1: a dot product is a cosine
-        self.assertEqual(bridge.combine([one]), one)
-        self.assertEqual(len(bridge.combine([fake.face_row(0, 1), fake.face_row(1, 2)])), 1024)     # any bytes
+        self.assertEqual(combine([one]), one)
+        self.assertEqual(len(combine([fake.face_row(0, 1), fake.face_row(1, 2)])), 1024)     # any bytes
 
     def test_one_person_one_row(self):
         b = self.bridge()
@@ -497,7 +498,7 @@ class SeveralFaces(WithDatabase):
         v.raw(json.dumps(dict(say, cam=1, track=2, label=5)))
         second = v.wait(event("enrolled", cam=1, track=2, label=5))
         self.assertEqual((second["into"], second["combined"]), (4, 2))
-        mean = bridge.combine([fake.face_row(0, 1), fake.face_row(1, 2)])
+        mean = combine([fake.face_row(0, 1), fake.face_row(1, 2)])
         until(lambda: self.stored() == [(4, "E7", MODEL)] and self.opened("template", 4) == mean)
         self.assertEqual(self.opened("image", 4)[:4], b"\x89PNG")           # the first face's picture is kept
         self.assertEqual(self.rows("SELECT employee_id, name FROM people"), [("E7", "Asha Rao")])
