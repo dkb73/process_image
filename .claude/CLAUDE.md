@@ -95,7 +95,14 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   pipeline control line `G <label> <Base64 row>`). `forget` removes one. Neither the key nor an embedding may
   reach a log or a client. Run once on a T4 in the cloud on 6 December 2026 with one stand-in camera
   (`fastpipe-dev/live/test/faces_run.py`); not in the container (no `psycopg` there), not on the laptop, not in
-  the page. No way yet to add a person from a photo file.
+  the page.
+- **A face from a photo** (`enroll_photo`, 11 December 2026): one WebSocket command that names an upload (a short
+  video of the picture) and a person, and no camera. Every session a client starts gives the pipeline one slot
+  more than its cameras; the service plays the upload there, stores the face and hides everything of that slot
+  from clients and `GET /presence` (`fastpipe/service/bridge_parts/sessions/photo.py`). It uses the running
+  session, whoever started it, and starts one with no cameras when none runs. `enroll_photo.py` and
+  `POST /people` send it. Not with `FP_CAMERAS`. Run on a T4 without a database (3.0 s into a running session);
+  `POST /people` was not run again after the change.
 - **Service tests without a GPU:** `fastpipe-dev/live/test/test_bridge.py` runs the bridge against
   `fake_fastpipe.py` (66 tests, about 90 seconds). `test_faces.py` beside it needs a PostgreSQL at `FP_TEST_DB`
   for most of its 15 tests.

@@ -9,6 +9,7 @@ import time
 
 from bridge_parts.core.config import DET, ENGINES, FASTPIPE, INPUT_GAP_S, PIPES, REC
 from bridge_parts.core.log import log
+from bridge_parts.core.state import hub
 
 
 def fastpipe_args(pipes, cams, zoom):
@@ -40,13 +41,13 @@ class ProcessPart:
                     os.unlink(f"{PIPES}/{name}")
                 except OSError:
                     pass
-        for i in range(self.cams):
+        for i in range(self.slots):
             p = f"{PIPES}/cam{i}.h264"
             if os.path.exists(p):
                 os.unlink(p)
             os.mkfifo(p)
             self.paths.append(p)
-        args = fastpipe_args(PIPES, self.cams, self.zoom)
+        args = fastpipe_args(PIPES, self.slots, self.zoom)
         log("starting", " ".join(args))
         self.t_start = time.monotonic()
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -114,6 +115,8 @@ class ProcessPart:
 
     def stop(self):
         self.quit = True
+        with hub:
+            self._photo_end("refused", "the session ended")
         if not self.alive:
             return
         self.control("Q")

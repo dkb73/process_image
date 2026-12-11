@@ -33,6 +33,7 @@ class OutputPart:
         log("fastpipe exited", code)
         with hub:
             was_alive, self.alive = self.alive, False
+            self._photo_end("refused", "the pipeline stopped")
         self.ctl.put(None)
         if was_alive and self.owner:        # the standing session's viewers are told by run_standing
             self.send(json.dumps({"event": "stopped", "code": code}))
@@ -42,6 +43,8 @@ class OutputPart:
         """One line of fastpipe's output."""
         if self.gone:
             return
+        if self.photo_tag and line.startswith(self.photo_tag):
+            return self._photo_result(line)     # the photo slot: its results go to nobody
         if line.startswith('{"cam"'):       # a result line: the pipeline is answering
             now = time.monotonic()
             if self.t_first is None:
@@ -59,28 +62,34 @@ class OutputPart:
         if "rtsp" in line:
             line = no_address(line)
         line = self.scrub(line)
-        note = name = None
+        note = name = photo = None
         # In one step with the send: a client that connects just now learns of this line from its session event or
         # from the line itself, never from neither.
         with hub:
             if not self.ready and line.startswith('{"event":"ready"'):
                 # fastpipe has opened its ends of the pipes: connect ours, then tell the browser to start sending
-                for i in range(self.cams):
+                for i in range(self.slots):
                     threading.Thread(target=self._writer, args=(i,), daemon=True).start()
                 self.ready = True
-                try:        # every client learns whether the video is drawn by fastpipe or the camera's own
-                    line = json.dumps(dict(json.loads(line), video=VIDEO), separators=(",", ":"))
+                try:        # every client learns whether the video is drawn by fastpipe or the camera's own, and
+                    # how many cameras the session has (fastpipe counts the photo slot too)
+                    line = json.dumps(dict(json.loads(line), cams=self.cams, video=VIDEO), separators=(",", ":"))
                 except ValueError:
                     pass
                 self._apply()
             elif line.startswith('{"event":"camera"'):
-                note = self._camera_event(line)
+                if self._photo_camera(line):
+                    line = None
+                else:
+                    note = self._camera_event(line)
             elif line.startswith('{"event":"enroll'):
                 name, line = self._enrolled(line)
+                if line and self._photo_answer(line):
+                    line, photo = None, True
             if line:
                 self.send(line)
-            if name and not self.owner:     # every viewer shows the same name
-                self.send(name)
+            if name and (photo or not self.owner):  # every viewer shows the same name; and the name of a face
+                self.send(name)                     # from a photo is news to the client that owns the session
         if note:
             log(note)
 
@@ -99,6 +108,8 @@ class OutputPart:
         for label, name in sorted(self.names.items()):
             self.control(name_line(label, name))
         self.load_faces()
+        if self.photo:              # a photo that came before fastpipe was ready
+            self._photo_play()
 
     def _stderr(self):
         for raw in self.proc.stderr:

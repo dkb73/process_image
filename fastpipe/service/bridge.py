@@ -14,7 +14,7 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
              A source is null (frames are pushed), an address, or an object with "id" (optional) and one of "url",
              "clip" (the name of a file in FP_CLIPS: {"clip":"door.mp4"}) or "upload" (an id POST /upload gave:
              {"upload":"<32 hex>.mp4"}). The pipeline plays a clip or an upload as a camera and starts it again at its end.
-             "record":false keeps the session out of GET /presence (enroll_photo.py: a photo is not a visit).
+             "record":false keeps the session out of GET /presence.
              {"op":"camera","cam":i,"url":"rtsp://..."|null,"id":"gate"}      attach or detach a camera while running
                                                           (or "clip":... / "upload":... in place of "url")
              {"op":"zones","cam":i,"zones":[{"id":1,"name":"Door","pts":[[x,y],...]}]}
@@ -27,6 +27,21 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
                                                           and "enrolled" then carries "into" (that row) and "combined"
                                                           (how many faces are in it)
              {"op":"forget","label":l}                    the face stored under that label is dropped
+             {"op":"enroll_photo","upload":"<32 hex>.mp4","name":"E1001","largest":false}
+                                                          a face from a photo, with no camera named. The upload is a
+                                                          short video of the one picture (enroll_photo.py makes it).
+                                                          It is played in a slot of fastpipe's that no client sees
+                                                          (every session a client starts has one: the number after
+                                                          its last camera), and the face found there is stored under
+                                                          "name", in the label that name has or the lowest free one.
+                                                          "largest":true takes the largest of several faces. It works
+                                                          in the session this client started, else in the one that
+                                                          runs, whoever started it; with none running the bridge
+                                                          starts one with no cameras, which is this client's. Answer,
+                                                          always: {"event":"photo","state":"stored","upload":...,
+                                                          "name":...,"label":l} or "state":"refused" with "detail".
+                                                          One photo at a time. Not with FP_CAMERAS. The rules are in
+                                                          bridge_parts/sessions/photo.py
              {"op":"video","cam":i,"on":true|false}       take, or stop taking, the video of a camera (see FP_VIDEO)
              {"op":"results","on":true|false}             take, or stop taking, frame-result JSON on this socket
                                                           (default on); reply: {"event":"results","on":true|false}
@@ -34,7 +49,7 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
                                                           change the camera list (only with FP_CAMERAS_EDIT, below)
       binary [u8 cam][u8 key][u16 0][u32 frame number] + one H.264 access unit (Annex B), for cameras with no address
       back   fastpipe's result and event lines, unchanged (never its "video" lines), plus
-             {"event":"log"|"stopped"|"error"|"video"|"session"|"zones_set"|"name"|"cameras_saved",...}
+             {"event":"log"|"stopped"|"error"|"video"|"session"|"zones_set"|"name"|"cameras_saved"|"photo",...}
              Every client learns the video mode (FP_VIDEO): "video":"drawn"|"raw" is in fastpipe's "ready" event and in
              the "session" event. The answer to op video is {"event":"video","cam":i,"state":"on"|"off"|"rejected",
              "drawn":true|false,"detail":...}. If fastpipe cannot make the picture for a camera, its subscribers get
@@ -56,8 +71,8 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
   POST /people     add a person from a photo: the body is a JPEG or PNG file (at most 10 MB) that shows one face. Headers:
                    X-FP-Upload: 1 (required, as for /upload), Content-Length, X-FP-Employee-Id (1 to 60 characters) and
                    X-FP-Person-Name (1 to 200), both percent-encoded UTF-8. ?largest=1 takes the largest face of several.
-                   The bridge makes the photo into a short video (the ffmpeg program), plays it in a session of its own
-                   and stores the face found in it (enroll_photo.py), then writes the name to the database.
+                   The bridge makes the photo into a short video (the ffmpeg program) and stores the face found in it
+                   with the enroll_photo command (enroll_photo.py), then writes the name to the database.
                    Answer {"employee_id":...,"name":...,"label":n}. 422 with the reason when the photo is not used (no
                    face, several faces, a face already known under another name). 409 when the service runs a standing
                    session (FP_CAMERAS) or a session is running. 503 without a ready face store (FP_DB, FP_FACE_KEY) or

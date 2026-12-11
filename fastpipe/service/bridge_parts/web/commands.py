@@ -11,6 +11,7 @@ from bridge_parts.core.state import current, hub, session_lock
 from bridge_parts.sessions.control import stop_session
 from bridge_parts.sessions.video import video_event
 from bridge_parts.standing.edit import edit_cameras, save_zones
+from bridge_parts.web.photo import photo_command
 from bridge_parts.web.start import start
 
 
@@ -50,6 +51,8 @@ def command(client, mine, data):
             return mine
         if what == "start":
             return start(client, mine, msg)
+        if what == "enroll_photo":  # answers with a photo event of its own, whatever happens
+            return photo_command(client, mine, msg)
         if what == "stop":          # ends the session this client started, never another client's
             if mine:
                 with session_lock:
@@ -130,8 +133,8 @@ def command(client, mine, data):
                     s.set_video(client, cam, on)
                 client.send(video_event(cam, "rejected" if why else "on" if on else "off", why))
         else:
-            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, forget, video, results, '
-                             'camera_add and camera_remove')
+            raise ValueError('unknown "op": the commands are start, stop, camera, zones, enroll, enroll_photo, forget, '
+                             'video, results, camera_add and camera_remove')
     except ValueError as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
         return mine

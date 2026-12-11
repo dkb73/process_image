@@ -135,7 +135,8 @@ Things worth knowing when you use these numbers:
 ## Messages you send
 
 Commands are JSON text messages. Video frames are binary messages. A command that cannot be carried out is answered
-with an `error` event (`camera` and `video` answer with their own event, `state` `rejected`); nothing changes and
+with an `error` event (`camera` and `video` answer with their own event, `state` `rejected`, and `enroll_photo`
+with a `photo` event, `state` `refused`); nothing changes and
 the connection stays open. A single message may be at most 64 MB; a larger one closes the connection.
 
 ### `start`
@@ -151,11 +152,12 @@ the connection stays open. A single message may be at most 64 MB; a larger one c
 |---|---|
 | `sources` | One entry per camera, in camera order (camera 0 first). A source is `null`, an RTSP address, or an object with an optional `id` and at most one of `url`, `clip`, `upload` (below). `null` is a camera you push video for (or attach later with `camera`). `id` is the name `GET /presence` reports as `CamID`; `{"id": ...}` alone is a pushed camera with a name |
 | `cams` | Used when there is no `sources`: the number of cameras, all pushed. With neither, the session has one pushed camera |
-| `record` | `false` keeps the session out of `GET /presence`, and its cameras out of `GET /readyz`, so the recorder writes nothing for it. `enroll_photo.py` and `POST /people` send it: a photo that is stored is not a visit. Default: recorded |
+| `record` | `false` keeps the session out of `GET /presence`, and its cameras out of `GET /readyz`, so the recorder writes nothing for it. Default: recorded |
 | `zoom` | 0.2 to 1.0, default 1.0. Use 0.5 when faces fill the picture (a webcam at arm's length): the detector misses faces wider than about 400 px, so this shrinks the picture for the detector only |
 
 A session has 1 to 16 cameras (`FP_MAX_CAMS` raises that, up to 64). The number is fixed at `start`: to leave room,
-start with extra `null` entries.
+start with extra `null` entries. The pipeline is started with one slot more, which no client sees: photos are
+played there ([`enroll_photo`](#enroll_photo)).
 
 The service answers with `ready` when it can take frames. Frames sent before `ready` are dropped. Each IP camera
 then gets its own `camera` event when it connects.
@@ -302,6 +304,43 @@ is deleted if there is one. Every client gets `{"event":"name","label":2,"name":
 under gets the same answer. A track that carries the label loses it at its next re-check, within a few seconds;
 until then `GET /presence` counts it as a face with no name.
 
+### `enroll_photo`
+
+```json
+{"op":"enroll_photo","upload":"0123456789abcdef0123456789abcdef.mp4","name":"E1001","largest":false}
+```
+
+Stores a face from a photo. No camera is named: the photo is not a camera of the session.
+
+| Field | Meaning |
+|---|---|
+| `upload` | The id `POST /upload` gave for a short video of the one picture. The pipeline stores a face only from video; `fastpipe/service/enroll_photo.py` makes the video (four seconds, 1280x720, H.264) and sends this command |
+| `name` | The name the face is stored under, up to 60 characters: the employee ID when the service keeps faces in a database |
+| `largest` | `true` takes the largest face when the photo shows several. Default `false`: such a photo is refused |
+
+The service plays the upload in a slot of the pipeline that no client sees, the number after the session's last
+camera. It looks at the results for two seconds after the first face, then stores that face the way `enroll` does.
+The label is the one `name` has already, else the lowest free one. Then the slot is emptied and the upload deleted.
+
+- **Which session.** The one this client started; else the one that is running, whoever started it. Its cameras
+  are not touched. With none running, the service starts one with no cameras (not recorded in `GET /presence`),
+  which belongs to this client: it ends when the client sends `stop` or disconnects.
+- **The answer** is always one `photo` event to the client that asked:
+  `{"event":"photo","state":"stored","upload":...,"name":"E1001","label":0}`, or `"state":"refused"` with the
+  reason in `detail`: no face, several faces, the face is already stored under another name, the pipeline could
+  not store it, another photo is being stored, the session ended, a wrong field. The session's own client also
+  gets a `name` event for a stored face.
+- One photo at a time. Not with a camera list (`FP_CAMERAS`), which takes no files, and not in a session of 64
+  cameras, which has no slot left.
+- The photo is looked at with the session's `zoom`.
+- **Tested** against the stand-in pipeline (`test_enroll_photo.py`), and on a Tesla T4 on 11 December 2026 with
+  EdgeFace-S and no database: with no session running a photo was stored in 13.5 s, the pipeline's start included;
+  into a running session of one clip it took 3.0 s, the clip's camera stayed at 30 results a second, and its owner
+  saw results for camera 0 only, `"cams":1` in `ready` and a `name` event. The photo was a frame of that clip:
+  234 of the camera's next 240 boxes carried the new label. A second face got label 1; the first face under
+  another name was refused. **Not tested:** on the real pipeline with `FP_DB`, with more than one camera, with a
+  photo that is not a frame of a test clip, and from a browser.
+
 ### `video`
 
 ```json
@@ -415,7 +454,8 @@ Besides results, the service sends events. An event always has an `event` field;
 | `camera` | `{"event":"camera","cam":0,"state":"online","w":1920,"h":1080,"fps":25,"codec":"h264","detail":""}` | An IP camera changed state. `online`: it is delivering video; `w`, `h` are the size its boxes are in. `offline`: `detail` says why and when the next try is, or `detached` after a `camera` command with `"url": null`. `rejected`: a `camera` command was refused |
 | `zones` | `{"event":"zones","cam":0,"count":2}` | A `zones` command was applied; `count` is how many zones the camera now has |
 | `enrolled` | `{"event":"enrolled","cam":0,"track":7,"label":2}` | The face was stored. The face itself (the pipeline adds it to this line) is never passed on |
-| `name` | `{"event":"name","label":2,"name":"Asha"}` | With a database: a stored face was loaded into the pipeline. `"name":null` after `forget`. With a camera list also after `enroll`: see the next section |
+| `name` | `{"event":"name","label":2,"name":"Asha"}` | With a database: a stored face was loaded into the pipeline. `"name":null` after `forget`. Also when a face from a photo was stored (`enroll_photo`). With a camera list also after `enroll`: see the next section |
+| `photo` | `{"event":"photo","state":"stored","upload":"...","name":"E1001","label":0}` | The answer to `enroll_photo`, only to the client that sent it. `refused` carries `detail` in place of `label` |
 | `enroll_failed` | `{"event":"enroll_failed","cam":0,"track":7,"label":2}` | The face could not be stored within 8 seconds |
 | `log` | `{"event":"log","line":"[engine] ..."}` | A line the pipeline printed. For information only |
 | `stopped` | `{"event":"stopped","code":0}` | The session ended. `code` is the pipeline's exit code, 0 after a `stop`. `reason` is added when another client's `start` ended it. With a camera list: the pipeline ended and is started again in `restart_s` seconds; `reason` says why, and `code` is `null` when the pipeline could not be launched or when a client changed the camera list (`restart_s` is then 0) |
@@ -657,10 +697,10 @@ curl -X POST http://127.0.0.1:8765/people -H 'X-FP-Upload: 1' \
 
 `?largest=1` takes the largest face when the photo shows several.
 
-The service makes the photo into a four-second video with the `ffmpeg` program, plays it in a session of its own,
-stores the face the pipeline finds (as `enroll` does) and then writes the name. It takes about ten seconds. A person
-who exists already gets the new name and the new face. The face is recognised on the cameras from the next session
-on.
+The service makes the photo into a four-second video with the `ffmpeg` program, stores the face the pipeline finds
+in it with [`enroll_photo`](#enroll_photo) and then writes the name. No session may be running (409), so the
+pipeline is started for the photo and stopped after it: about ten seconds. A person who exists already gets the new
+name and the new face. The face is recognised on the cameras from the next session on.
 
 | Status | When |
 |---|---|
@@ -683,6 +723,8 @@ on.
   one camera, then Unknown, the score staying near `match_thr`. **Not tested:** the image built from the Dockerfile
   as it is now (the test image was an older image with `ffmpeg`, `psycopg` and these service files added), and
   the session being left out of `GET /presence` on the real pipeline (`"record": false` was added after that run).
+  Since 11 December 2026 the face is stored with `enroll_photo`: this endpoint was not run again after that
+  change, on the real pipeline or with PostgreSQL (`test_faces.py` needs a database, and none was at hand).
 
 ## `GET /config`: what the service can do
 

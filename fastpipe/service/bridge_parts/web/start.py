@@ -34,12 +34,18 @@ def _start(client, mine, msg, claims):
     except (ValueError, TypeError, OverflowError) as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))
         return mine
+    return launch(client, cams, zoom, sources, msg.get("record") is not False)
+
+
+def launch(client, cams, zoom=1.0, sources=None, record=True):
+    """Start a session of `cams` cameras that belongs to `client`. Returns it, or None when fastpipe could not be
+    started (the client has been told why)."""
     taken = "Another page started the pipeline, so this one was stopped."
     stop_session(taken, by=client)  # one fastpipe at a time: the running session ends, whoever started it
     if SELFCHECK:                   # and the start-up self-check finishes first
         selfcheck_done.wait(SELFCHECK_TIMEOUT_S + 30)
     try:
-        new = Session(cams, client, zoom, sources, record=msg.get("record") is not False)
+        new = Session(cams, client, zoom, sources, record=record, photos=True)
         new.launch()
     except (OSError, ValueError, TypeError, OverflowError) as e:
         client.send(json.dumps({"event": "error", "message": str(e)}))

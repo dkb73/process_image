@@ -12,6 +12,10 @@ class Refused(Exception):
     """This photo is not stored; the text says why."""
 
 
+class Gone(Refused):
+    """The connection did not answer, or closed: it is of no more use."""
+
+
 class WS:
     """Just enough of a WebSocket client: masked text frames out, text frames in as dicts."""
 
@@ -37,12 +41,12 @@ class WS:
         while True:
             left = until - time.monotonic()
             if left <= 0:
-                raise Refused("the service did not answer in time")
+                raise Gone("the service did not answer in time")
             self.s.settimeout(left)
             try:
                 h = self.f.read(2)
                 if len(h) < 2:
-                    raise Refused("the service closed the connection")
+                    raise Gone("the service closed the connection")
                 op, n = h[0] & 0x0F, h[1] & 0x7F
                 if n == 126:
                     n = struct.unpack(">H", self.f.read(2))[0]
@@ -50,9 +54,9 @@ class WS:
                     n = struct.unpack(">Q", self.f.read(8))[0]
                 data = self.f.read(n)
             except socket.timeout:
-                raise Refused("the service did not answer in time") from None
+                raise Gone("the service did not answer in time") from None
             if op == 8:
-                raise Refused("the service closed the connection")
+                raise Gone("the service closed the connection")
             if op == 1:
                 try:
                     m = json.loads(data)

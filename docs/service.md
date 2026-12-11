@@ -171,20 +171,26 @@ python3 fastpipe/service/enroll_photo.py E1001.jpg E1002.png     # or a folder o
 ```
 
 The pipeline stores a face only from video. So the script makes each photo into a four-second video of that one
-picture (it needs the `ffmpeg` program), posts it with `POST /upload`, plays it as the only camera of a session and
-sends the same `enroll` command the page sends. The face is then kept like any other: in PostgreSQL when the service
-runs with `FP_DB` and `FP_FACE_KEY`, otherwise until the pipeline stops.
+picture (it needs the `ffmpeg` program), posts it with `POST /upload` and sends one command, `enroll_photo`, which
+names the upload and the person and no camera ([api.md](api.md#enroll_photo)). The service plays the video in a
+slot of the pipeline that no client sees and stores the face found there. The face is then kept like any other: in
+PostgreSQL when the service runs with `FP_DB` and `FP_FACE_KEY`, otherwise until the pipeline stops.
 
 - A photo is refused when no face is found, when it shows more than one face (`--largest` takes the largest), or
   when the face is already known under another name. A person stored already gets the new face in place of the old.
 - `--bridge http://host:port` for a service that is not on `127.0.0.1:8765`.
-- It starts a session of its own. It does not work while the service runs a fixed camera list (`FP_CAMERAS`): start
-  the service without the list, store the faces, start it with the list again. It ends a session somebody else runs.
-- One session per photo, about ten seconds each. The session is started with `"record": false`, so it does not
-  show in `GET /presence` and the recorder writes no stay for the photo.
-- **Tested** on a Mac against the stand-in pipeline (`test_enroll_photo.py`, 5 tests). **Not tested:** the script
-  from the command line against the real pipeline. `POST /people`, which calls it, was run with a real photo on a
-  Tesla T4 ([api.md](api.md#post-people-a-person-from-a-photo)).
+- A session that is running goes on and gets the face; its cameras are not touched. With none running, the service
+  starts the pipeline with no cameras for the photos and stops it when the script ends: once for all the photos of
+  one run. Nothing of a photo shows in `GET /presence`.
+- It does not work while the service runs a fixed camera list (`FP_CAMERAS`), which takes no files: start the
+  service without the list, store the faces, start it with the list again.
+- Until 11 December 2026 the script started a session of its own for every photo and sent `enroll` for camera 0.
+  That ended whatever session was running, and named a camera that was not one.
+- **Tested** on a Mac against the stand-in pipeline (`test_enroll_photo.py`, 9 tests), and on a Tesla T4 on
+  11 December 2026: 13.5 s for a photo with no session running, 3.0 s into a running session, whose camera kept
+  30 results a second ([api.md](api.md#enroll_photo) has the rest). **Not tested:** the script's command line on
+  the real pipeline (its `enroll()` was called there, one photo at a time), a photo that is not a frame of a test
+  clip, and `POST /people` since this change.
 
 The same over HTTP, with the person's name: `POST /people` ([api.md](api.md#post-people-a-person-from-a-photo)).
 
@@ -213,7 +219,7 @@ lists which file holds what. The others are in `fastpipe-dev/live/`:
 | `test/test_bridge.py` | anywhere | Tests of `bridge.py` against that stand-in (`python3 test/test_bridge.py`), including per-viewer frame results |
 | `test/test_presence.py` | anywhere | Unit tests of `presence.py` (`python3 test/test_presence.py`) |
 | `enroll_photo.py` | anywhere with `ffmpeg` | Stores faces from photo files through the running service; Python standard library only |
-| `test/test_enroll_photo.py` | anywhere | Tests of `enroll_photo.py` against the stand-in (5 tests; two need `ffmpeg`) |
+| `test/test_enroll_photo.py` | anywhere | Tests of the `enroll_photo` command and of `enroll_photo.py` against the stand-in (9 tests; two need `ffmpeg`) |
 | `test/test_faces.py` | anywhere | Tests of the stored faces against the stand-in pipeline (19 tests, about 40 seconds). All but five need `psycopg` and a PostgreSQL at `FP_TEST_DB`, and are skipped without them |
 | `test/faces_run.py` | GPU machine | The same on the real pipeline: names a face, reads its row, stops and starts everything, kills `fastpipe`, forgets the face, and reports each step |
 | `local.env` | Mac | Your `LAPTOP`, `LAPTOP_USER` and, if needed, `LAPTOP_KEY` (not in git) |
