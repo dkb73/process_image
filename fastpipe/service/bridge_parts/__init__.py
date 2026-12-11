@@ -12,6 +12,7 @@ sessions/   session.py    Session: one run of fastpipe, and what it knows
             output.py     what fastpipe prints: results, events, its log
             video.py      a camera's video on its way to the clients
             enroll.py     faces and names: enroll, forget, the faces kept in the database
+            photo.py      a face from a photo, stored through a slot no client sees
             slots.py      a slot's camera and zones
             control.py    ending the session; the "session" event
 standing/   run.py        the standing session (FP_CAMERAS): started by the bridge, started again when it exits
@@ -30,4 +31,5 @@ web/        handler.py    the HTTP handler, made of the routes below
             client.py     one client and its send queue
             commands.py   the "op" messages of a client
             start.py      the start command
+            photo.py      the enroll_photo command
 """

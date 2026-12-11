@@ -23,6 +23,13 @@ if UPLOAD_MAX_MB == int(UPLOAD_MAX_MB):
     UPLOAD_MAX_MB = int(UPLOAD_MAX_MB)
 UPLOAD_MAX = int(UPLOAD_MAX_MB * (1 << 20))
 PHOTO_MAX = 10 << 20                                            # largest POST /people body
+# enroll_photo (bridge_parts/sessions/photo.py). Seconds:
+PHOTO_WAIT_S = 30.0         # fastpipe plays the upload and a face is chosen within this, or the photo is refused
+PHOTO_LOOK_S = 2.0          # results looked at after the first face, before the face is chosen
+PHOTO_NO_FACE_S = 8.0       # results for this long and no face in them: the photo has none
+PHOTO_ANSWER_S = 10.0       # fastpipe answers an enroll within this
+PHOTO_TRIES = 5             # how often fastpipe is asked to store the face, a second apart
+PIPE_SLOTS = 64             # camera slots one fastpipe is started with, at most
 UPLOAD_KEEP = 8                                                 # stored uploads at most
 UPLOAD_EXTS = ("mp4", "m4v", "mov", "mkv", "webm", "ts", "h264", "h265")
 UPLOAD_ID = re.compile(r"[0-9a-f]{32}\.(?:" + "|".join(UPLOAD_EXTS) + ")")

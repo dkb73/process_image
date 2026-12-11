@@ -3,21 +3,29 @@ import queue
 import threading
 import time
 
+from bridge_parts.core.config import PIPE_SLOTS
 from bridge_parts.core.state import presence
 from bridge_parts.sessions.enroll import EnrollPart
 from bridge_parts.sessions.output import OutputPart
+from bridge_parts.sessions.photo import PhotoPart
 from bridge_parts.sessions.process import ProcessPart
 from bridge_parts.sessions.slots import SlotsPart
 from bridge_parts.sessions.video import VideoPart
 
 
-class Session(ProcessPart, OutputPart, VideoPart, EnrollPart, SlotsPart):
+class Session(ProcessPart, OutputPart, VideoPart, EnrollPart, PhotoPart, SlotsPart):
     """One run of fastpipe and its camera pipes. Only one exists at a time (one GPU). It belongs to the client that
     started it, or to nobody: that is the standing session (FP_CAMERAS), which every client watches and which gets a
     new Session each time fastpipe is started again."""
 
-    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None, fresh=True, record=True):
+    def __init__(self, cams, owner, zoom=1.0, sources=None, prev=None, fresh=True, record=True, photos=False):
         self.cams = cams
+        # `photos` (the sessions clients start): fastpipe gets one slot more, which no client sees, to play a photo
+        # in (photo.py). `slots` is how many fastpipe has
+        self.photo_slot = cams if photos and cams < PIPE_SLOTS else None
+        self.slots = cams + (self.photo_slot is not None)
+        self.photo_tag = None if self.photo_slot is None else '{"cam":%d,' % self.photo_slot
+        self.photo = None           # the photo being stored (photo_begin)
         self.record = record        # False (start's "record": false): nothing of it reaches GET /presence, and
                                     # /readyz does not list its cameras. A photo that is stored is not a visit
         self.owner = owner          # the Client that started it and gets its output; None: every client gets it
@@ -68,5 +76,5 @@ class Session(ProcessPart, OutputPart, VideoPart, EnrollPart, SlotsPart):
         self.t_out = None           # last result line from fastpipe
         self.frames_in = 0
         self.results_out = 0
-        self.queues = [queue.Queue() for _ in range(cams)]
+        self.queues = [queue.Queue() for _ in range(self.slots)]
         self.paths = []
