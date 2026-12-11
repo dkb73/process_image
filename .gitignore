@@ -3,6 +3,8 @@ build/
 __pycache__/
 *.pyc
 .venv/
+# Pinned third-party skill (includes upstream example images); install per checkout.
+/.agents/skills/hallmark/
 
 # never in this repository: your own settings, model files, pictures and clips (they can show faces)
 .env
@@ -18,3 +20,6 @@ __pycache__/
 *.h265
 *.jpg
 *.png
+# the pictures of the built dashboard screens: a drawn scene in place of a camera, no faces (the owner asked for
+# them with the pull request, December 2026)
+!docs/dashboard-ui/screens/*.png

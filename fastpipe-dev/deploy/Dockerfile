@@ -82,6 +82,8 @@ COPY fastpipe/service/bridge_parts /opt/fastpipe/service/bridge_parts
 COPY fastpipe/service/presence_parts /opt/fastpipe/service/presence_parts
 COPY fastpipe/service/faces_parts /opt/fastpipe/service/faces_parts
 COPY fastpipe/service/enroll_photo_parts /opt/fastpipe/service/enroll_photo_parts
+# the operator dashboard at /dashboard/: static files the bridge serves
+COPY fastpipe/service/dashboard /opt/fastpipe/service/dashboard
 COPY fastpipe-dev/deploy/entrypoint.sh fastpipe-dev/deploy/healthcheck.py /opt/fastpipe-deploy/
 # A separate chmod, not COPY --chmod: that flag needs BuildKit, and this file should also build with Docker's older
 # builder (the one a plain docker.io install has, without the buildx plugin).

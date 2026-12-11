@@ -7,7 +7,7 @@ it was built from are in `.claude/memory/`.
 
 | Path | Content |
 |---|---|
-| `fastpipe/` | Main code only. The GPU-resident pipeline (C++17, CUDA, TensorRT): `src/`, `CMakeLists.txt`, `setup/`. The service and camera page (`service/`: `bridge.py`, `presence.py`, `faces.py`, `enroll_photo.py`, each with its parts in a `<name>_parts/` folder, and `index.html`). The recorder and database migrations (`recorder/`) |
+| `fastpipe/` | Main code only. The GPU-resident pipeline (C++17, CUDA, TensorRT): `src/`, `CMakeLists.txt`, `setup/`. The service and camera page (`service/`: `bridge.py`, `presence.py`, `faces.py`, `enroll_photo.py`, each with its parts in a `<name>_parts/` folder, `index.html`, and the operator dashboard in `dashboard/`). The recorder and database migrations (`recorder/`) |
 | `fastpipe-dev/` | Everything else: the service's start scripts and tests (`live/`), the Docker files and health check (`deploy/`), the detector's model file and its licence (`models/`), PostgreSQL with its backup and the recorder's tests (`recorder/`, `docs/recorder.md`), the model comparison (`benchmarks/models/`), measuring and checking scripts (`tools/`) |
 | `docs/` | Every document. The root `README.md` lists them |
 
@@ -79,6 +79,16 @@ from `main` on 3 December 2026 at the owner's request. It is in the git history 
   frames per camera are left out, once. "GPU busy" on that machine varies by up to 8 points between equal runs.
   Through the service on the T4 (three cameras: IP camera, clip, upload) names and zone names were in the
   picture, and the page in Chrome showed a frame 0.3 s after it reached the browser. Table: `docs/pipeline.md`.
+- **The operator dashboard** is `fastpipe/service/dashboard/`, served at `/dashboard/` as static files. Its
+  `index.html`, `astryx.css` and `report-controls.js` are built by `fastpipe-dev/agent-tools` (`npm run
+  build:dashboard`): do not edit them by hand. Without a camera list it adds cameras itself (an RTSP address, this
+  device's camera, a test clip) in a session the page owns: 8 slots, gone when the page closes, nothing saved.
+  Zones are rectangles that may not overlap; that is the page's rule, the service takes any polygon. Register
+  faces uses this device's camera. None of it works with `FP_CAMERAS`. A tab out of view keeps two seconds of
+  video at most and stops asking for video after 15 s. Run on a T4 on 11 December 2026 with test clips and a
+  stand-in for the webcam; the owner used it in Chrome with a real webcam. Never with a real IP camera, and not from
+  the container image. Screens and
+  rules: `docs/dashboard-ui/design.md`.
 - **Faces kept between runs:** with `FP_DB` (PostgreSQL, `psycopg` 3) and `FP_FACE_KEY`, the bridge writes each
   named face (embedding and 112x112 picture, encrypted with pgcrypto) into the recorder's `face_templates` and
   loads every one into the pipeline at each start (`fastpipe/service/faces.py`, migration `002_faces.sql`,
