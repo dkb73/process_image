@@ -26,6 +26,7 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 | `/people` | POST | Adds a person: employee ID, name and a photo of the face | JSON with the person and the face's label |
 | `/presence` | GET | Who is in each camera and zone, second by second | JSON list, one record per camera and zone per second |
 | `/` | GET | The camera test page | HTML |
+| `/dashboard/` | GET | Operator dashboard (multi-screen UI) | HTML, CSS, JS |
 | `/enroll` | GET | The same page with "Add a person": several faces of one person, stored while the head turns ([service.md](service.md#add-a-person-in-the-browser-enroll)) | HTML |
 | `/clips` | GET | Lists the test clips stored on the GPU machine | JSON list of file names |
 | `/clip/<name>` | GET | Sends one test clip | MP4 video |

@@ -10,6 +10,17 @@ scripts can be run where they are: `bash /mnt/e/bench/fastpipe-dev/tools/check/d
 `REC=<name>` picks the recogniser engine for any script that runs `fastpipe`: `edgeface_s` (default),
 `edgeface_base`, `r50`, `mbf`.
 
+## Agent tooling
+
+Agent tooling is optional; do not install it in `fastpipe/` or include it in the service image.
+For dashboard design, use the
+project's wireframes and Astryx components; use Hallmark for design direction or an explicitly requested audit.
+
+| Location | Purpose |
+|---|---|
+| `fastpipe-dev/agent-tools/` | Private npm workspace for Astryx, StyleX and the neutral theme. Run `npm ci`, then `npm run build:dashboard` to regenerate `index.html`, `astryx.css` and the interactive `report-controls.js` bundle under `fastpipe/service/dashboard/`. Edit `report-controls.jsx`, not its generated bundle. The browser uses local assets; it needs no npm server or CDN. Verify with `npx astryx doctor --built ../../fastpipe/service/dashboard`. |
+| `.agents/skills/hallmark/` | Project-local copy of [Hallmark](https://github.com/nutlope/hallmark), including its license, references and scripts. From the repository root run `bash fastpipe-dev/agent-tools/install-hallmark.sh` (Git Bash on Windows). The installer pins the revision; the third-party bundle and its example images are not committed. |
+
 ## bench/: speed and capacity
 
 | Script | Purpose |

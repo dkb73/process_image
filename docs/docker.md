@@ -246,7 +246,8 @@ service runs as. The format and what clients may then do are in
   `video` capability adds the driver's `libnvidia-encode.so.1`. Nothing was added to the image for it.
 - **In the runtime image:** the CUDA runtime library, FFmpeg's libraries, Python for the bridge, `tini`, the
   `fastpipe` binary, `build_engines.sh`, `bridge.py`, `presence.py`, `index.html` (and, since 10 December 2026, the `*_parts/`
-  folders that hold the parts of the service's Python files), `entrypoint.sh` and
+  folders that hold the parts of the service's Python files; since 11 December 2026 the `dashboard/` folder, in an
+  image that was not built yet), `entrypoint.sh` and
   (added 8 December 2026 for `POST /people`) `enroll_photo.py`, the `ffmpeg` program and `python3-psycopg`,
   `healthcheck.py`. No compiler, no headers, no models, no engines.
   The sizes are from before those three were added and were not measured again. Of the 662 MB, 225 MB is Python, `tini` and FFmpeg's libraries, 162 MB the CUDA base, 88 MB Ubuntu, and 1 MB the
