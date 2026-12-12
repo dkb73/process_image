@@ -1,4 +1,4 @@
-"""GET: the page, the dashboard, the clips, /config, /presence and the two probes."""
+"""GET: the page, the dashboard, the clips, /config, /presence and the two probes. /search/... is in search.py."""
 import json
 import os
 import re
@@ -34,6 +34,8 @@ class GetRoutes:
             except ValueError:
                 return self._json(400, {"error": "since is a number of seconds since 1970 (UTC)"})
             return self._json(200, presence.records(since, q.get("cam", [None])[0], q.get("zone", [None])[0]))
+        if path.startswith("/search/"):
+            return self._search()
         if path in ("/", "/index.html", "/enroll"):       # /enroll: the same page, with "Add a person" open
             return self._file(os.path.join(HERE, "index.html"), "text/html; charset=utf-8")
         if path == "/dashboard" or path.startswith("/dashboard/"):

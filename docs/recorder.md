@@ -1,8 +1,9 @@
 # Recorder: who was where, kept in PostgreSQL
 
-`fastpipe/recorder/recorder.py` reads the service's `GET /presence` every 2 seconds and writes one row per stay
-into PostgreSQL. The answers survive a restart of the service. [Person search](#person-search) reads this history
-over HTTP. The same folder holds the tables the dashboard will need (people, face templates, cameras, users,
+`fastpipe/recorder/recorder.py` takes the service's presence records every 5 seconds and writes one row per stay
+into PostgreSQL. The answers survive a restart of the service. It runs inside the service (`FP_RECORD_DB`) or as a
+program of its own that reads `GET /presence`. [Person search](#person-search) reads this history over HTTP, for
+today or any earlier day, and the dashboard's search shows it. The same folder holds the tables the dashboard will need (people, face templates, cameras, users,
 recordings), an audit log kept by the database itself, and database roles. A daily backup is set up for development.
 
 The service uses the same database for the faces it knows: with `FP_DB` and `FP_FACE_KEY` it writes each named
@@ -18,21 +19,58 @@ camera, one named person: 4 stays, on the person row the service had made). **No
 than two minutes of running, the database on another machine, a restore on another server, a time zone other
 than UTC.
 
+**Tested, 11 December 2026** (batches, `FP_RECORD_DB`, days in the search, the dashboard's search). On a Mac with
+PostgreSQL 17 and the stand-in pipeline: `test_recorder.py` 21 tests, `test_person_search.py` 11, the service's
+`test_bridge.py` 72, `test_presence.py` 53, `test_enroll_photo.py` 9, `test_faces.py` 19 of 20 (the one that fails,
+`NotKept.test_database_away`, fails the same way without this change). On a Tesla T4 in the cloud, with the image
+built from `fastpipe-dev/deploy/Dockerfile`, PostgreSQL 17 and the real pipeline: the service with `FP_RECORD_DB`
+and `FP_SEARCH`, no recorder program; one test clip as a camera for two minutes; a stored person the pipeline named
+was written as one stay that grew with each batch, and the dashboard showed "Here now" about 6 seconds behind the
+live count. A past day and today were shown from rows already there and from made-up rows. With the database's time
+zone set to Asia/Kolkata, a day's table showed Indian times and said so; this laptop's two cameras through the camera
+test page were written as cameras `0` and `1` with their zones. The code was tidied after that (12 December 2026;
+the search takes one day, `?day=`): the Mac tests above were run again and the dashboard's search was checked in a
+browser against the stand-in pipeline, not again on the GPU. **Not tested:** a network camera, 1000 people on the
+site's machine (the numbers below are from a Mac), more than half an hour of running, the service running the
+recorder while the database goes away and comes back on the GPU machine.
+
 ## Run it
 
 ```bash
 docker compose -f fastpipe-dev/recorder/docker-compose.yml up -d     # PostgreSQL on 127.0.0.1:5432, daily backup
 pip install -r fastpipe/recorder/requirements.txt
 python3 fastpipe/recorder/migrate.py                                 # makes the tables; run again after an update
+```
+
+Then record in one of two ways, not both:
+
+```bash
+# 1. inside the service: stays are written whenever the service runs. Nothing else to start
+FP_RECORD_DB=postgresql://recorder:...@127.0.0.1:5432/fastpipe python3 fastpipe/service/bridge.py
+
+# 2. as a program of its own, beside a service that runs already
 python3 fastpipe/recorder/recorder.py
 ```
 
+Inside the service the recorder is the same code in a thread: it is handed the presence records and the cameras'
+states and asks for nothing over HTTP. A database that is away is said in the service's log (the kind of error and the first 200 characters of its
+text) and tried again every 5 seconds; the service itself goes on. Run on its own, the recorder says the same on
+standard error.
+
 | Setting | Default | Meaning |
 |---|---|---|
-| `REC_DB` | `postgresql://postgres:postgres@127.0.0.1:5432/fastpipe` | The database. The default is the superuser with a developer's password: see "On site" |
-| `REC_BRIDGE` | `http://127.0.0.1:8765` | The service |
+| `FP_RECORD_DB` | unset | Way 1: the database, in the service's environment. No default: unset means the service records nothing |
+| `REC_DB` | `postgresql://postgres:postgres@127.0.0.1:5432/fastpipe` | Way 2: the database. The default is the superuser with a developer's password: see "On site" |
+| `REC_BRIDGE` | `http://127.0.0.1:8765` | Way 2: the service |
 | `REC_GAP_S` | 60 | Longest absence that still counts as the same stay |
-| `REC_POLL_S` | 2 | Seconds between two reads |
+| `REC_POLL_S` | 5 | Seconds between two reads. One read is one batch and one transaction (it was 2 until 11 December 2026) |
+
+**One batch.** The seconds of a batch are joined before anything is written: a person who stood at one camera for
+the whole batch costs one statement, not one a second, and the statements of a batch are sent to the database
+together. So the newest stay in the database is up to `REC_POLL_S` seconds old, plus the 2 seconds the service
+waits before it finishes a second. Measured on a Mac with PostgreSQL 17, 11 December 2026, on a table that already
+held 3 million stays: one 5-second batch with 1000 people in view at 20 cameras took 478 ms the old way (one
+statement per person and second) and 60 ms now. Not measured on the site's machine.
 
 After a restart the recorder carries on from the newest row; the service keeps 600 seconds, so a recorder that was
 down for less loses nothing. The Compose file's own settings (password, time zone, backup folder) are listed at its
@@ -71,9 +109,25 @@ python3 fastpipe/recorder/person_search.py
 From another terminal:
 
 ```bash
-curl 'http://127.0.0.1:8766/people/E1001'
+curl 'http://127.0.0.1:8766/people/E1001'                                    # where the person is, and today's stays
 curl 'http://127.0.0.1:8766/people/Alex%20Ng'
+curl 'http://127.0.0.1:8766/people/E1001?day=2026-12-08'                     # the stays of one earlier day
 ```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FP_SEARCH_DB` | none | The database, with the `person_search` login |
+| `FP_SEARCH_PORT` | 8766 | Port on `127.0.0.1` |
+| `FP_SEARCH_NOW_S` | 15 | A person seen within this many seconds is "here now". Keep it longer than `REC_POLL_S` plus 2 |
+
+**In the dashboard.** A page cannot ask the search itself: it listens on this machine only and answers its own
+address only. Start the service with `FP_SEARCH=http://127.0.0.1:8766` and it passes `GET /search/people/...` on to
+the search and the answer back ([api.md](api.md#person-search)). The dashboard's Home screen then has a name box
+and a "Now" button with a date picker under it. The service has no login: with `FP_SEARCH` set, whoever can reach
+its port can ask where a person was.
+
+Measured with the same 3 million stays (1000 people, 30 days, 100 stays a day each): an answer took 11 ms for
+today and 11 ms for a day three days back.
 
 `FP_SEARCH_PORT` defaults to `8766`. The service listens on `127.0.0.1` only. It needs PostgreSQL, not the camera
 bridge or a GPU. It has no login of its own for HTTP callers; keep it local, or put it behind an authenticated
@@ -147,6 +201,10 @@ docker compose -f fastpipe-dev/recorder/docker-compose.yml exec backup \
   do not log statements with their parameters. Lose the key and the stored faces cannot be opened; there is no
   way yet to change it.
 - `attendance_daily` counts by calendar day, so a shift over midnight shows as two days.
+- "Here now" is up to `FP_SEARCH_NOW_S` seconds late in both directions: a person who just arrived shows after the
+  next batch, and a person who left still shows as here for that long.
+- The search finds one person at a time. There is no "who was at this camera" and no "who is in this zone" yet.
+- A drawn zone is a number in the database (`region`). Its name and its corners are kept by the service only.
 - A camera's state is read every `REC_POLL_S` seconds: a change shorter than that is missed, and `at` is when the
   recorder noticed. While the recorder is down, nothing is noted.
 - A new `start` on the service with other cameras under the same `CamID` continues the old camera's rows.
@@ -159,8 +217,8 @@ Runtime code and migrations are in `fastpipe/recorder/`. Docker Compose and the 
 
 | File | Purpose |
 |---|---|
-| `recorder.py` | The recorder |
-| `person_search.py` | Read-only HTTP lookup for a person's last sighting and today's stays |
+| `recorder.py` | The recorder: `fold` joins the seconds of a batch, `Recorder.store` writes it, `run` is the loop. A program of its own, or run by the service (`FP_RECORD_DB`) |
+| `person_search.py` | Read-only HTTP lookup: where a person is now or was last, and the stays of today or of the days asked for |
 | `migrate.py` | Runs the files of `migrations/` that are new to the database |
 | `migrations/001_init.sql` | Tables, views, audit triggers, roles. A change goes into a new file with the next number |
 | `migrations/002_faces.sql` | For the service's stored faces: `label` and the encrypted picture on `face_templates`, pgcrypto, the role `fp_service` |

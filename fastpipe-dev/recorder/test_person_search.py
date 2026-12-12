@@ -9,7 +9,7 @@ import threading
 import unittest
 import uuid
 from contextlib import contextmanager, redirect_stderr
-from datetime import timedelta
+from datetime import date, timedelta
 from io import StringIO
 from urllib.parse import quote
 from unittest.mock import patch
@@ -52,7 +52,7 @@ class HTTPTest(unittest.TestCase):
     def test_decodes_one_segment_and_does_not_cache(self):
         with patch.object(person_search, "lookup", return_value=(200, {"ok": True})) as lookup, serve("test") as port:
             self.assertEqual(request(port, "/people/" + quote("É / +", safe="")), (200, "no-store", {"ok": True}))
-            lookup.assert_called_once_with("test", "É / +")
+            lookup.assert_called_once_with("test", "É / +", None)       # no day asked for: today
 
     def test_invalid_routes_and_methods_do_not_query_database(self):
         with patch.object(person_search, "lookup") as lookup, serve("test") as port:
@@ -66,6 +66,17 @@ class HTTPTest(unittest.TestCase):
             self.assertEqual(request(port, "/people/E1", headers={"Host": "not-local.example"}),
                              (400, "no-store", {"error": "invalid_host"}))
             lookup.assert_not_called()
+
+    def test_the_day_is_checked_before_the_database_is_asked(self):
+        with patch.object(person_search, "lookup", return_value=(200, {})) as lookup, serve("test") as port:
+            for query in ("day=2026-13-01", "day=yesterday", "day=20261205", "day="):
+                with self.subTest(query=query):
+                    self.assertEqual(request(port, "/people/E1?" + query), (400, "no-store", {"error": "invalid_date"}))
+            lookup.assert_not_called()
+            for query, day in (("day=2026-12-05&x=1", date(2026, 12, 5)), ("x=1", None)):
+                with self.subTest(query=query):
+                    self.assertEqual(request(port, "/people/E1?" + query)[0], 200)
+                    lookup.assert_called_with("test", "E1", day)
 
     def test_database_error_does_not_expose_details(self):
         log = StringIO()
@@ -99,7 +110,7 @@ class DatabaseTest(unittest.TestCase):
         cls.db.execute(
             """INSERT INTO people (employee_id, name)
                VALUES ('E1001', 'Alex Ng'), ('E1002', 'Alex Ng'), ('E1003', 'E1001'), ('E1004', 'Pat % Lee'),
-                      ('E1005', 'Past Person')"""
+                      ('E1005', 'Past Person'), ('E1006', 'Seen Just Now')"""
         )
         cls.db.execute("INSERT INTO zones (name) VALUES ('Entrance'), ('Lab')")
         cls.db.execute(
@@ -124,12 +135,14 @@ class DatabaseTest(unittest.TestCase):
         stay("E1001", "lab", 0, mid + 2 * hour, mid + 3 * hour)
         stay("E1002", "lab", 0, mid + day, mid + day + hour)
         stay("E1005", "entrance", 0, mid - day, mid - hour)
+        now = cls.db.execute("SELECT now()").fetchone()[0]
+        stay("E1006", "lab", 4, now - timedelta(minutes=5), now)
         server = serve(cls.dsn)
         cls.port = server.__enter__()
         cls.addClassCleanup(server.__exit__, None, None, None)
 
-    def get(self, term):
-        status, cache, data = request(self.port, "/people/" + quote(term, safe=""))
+    def get(self, term, query=""):
+        status, cache, data = request(self.port, "/people/" + quote(term, safe="") + query)
         self.assertEqual(cache, "no-store")
         return status, data
 
@@ -166,6 +179,28 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(data["last_seen"]["last_seen"], (self.start - timedelta(hours=1)).isoformat())
         self.assertEqual(data["stays"], [])
         self.assertEqual(self.get("E1002")[1]["stays"], [])
+
+    def test_here_now_is_a_person_seen_in_the_last_seconds(self):
+        data = self.get("E1006")[1]
+        self.assertIs(data["here_now"], True)
+        self.assertEqual((data["last_seen"]["cam_id"], data["last_seen"]["region"]), ("lab", 4))
+        self.assertIs(self.get("E1005")[1]["here_now"], False)      # seen last yesterday
+        self.assertIs(self.get("E1004")[1]["here_now"], False)      # never seen
+
+    def test_a_past_day(self):
+        yesterday = (self.day - timedelta(days=1)).isoformat()
+        data = self.get("E1001", f"?day={yesterday}")[1]
+        self.assertEqual(data["date"], yesterday)
+        self.assertEqual([s["region"] for s in data["stays"]], [1, 2])      # the second one goes on past midnight
+        self.assertIs(data["has_more"], False)
+        self.assertEqual(self.get("E1005", f"?day={yesterday}")[1]["stays"][0]["cam_id"], "entrance")
+        self.assertEqual(self.get("E1001", "?day=2020-01-01")[1]["stays"], [])
+        self.assertEqual(self.get("E1001", "?day=2026-02-30")[0], 400)
+
+    def test_a_long_answer_is_cut_and_says_so(self):
+        with patch.object(person_search, "MAX_STAYS", 1):
+            data = self.get("E1001")[1]
+        self.assertEqual(([s["region"] for s in data["stays"]], data["has_more"]), ([2], True))
 
     def test_role_cannot_write_or_read_sensitive_columns(self):
         with psycopg.connect(self.dsn, autocommit=True) as conn:

@@ -513,6 +513,27 @@ class SeveralFaces(WithDatabase):
         self.assertNotIn("Asha", b.log())
 
 
+class Recording(WithDatabase):
+    """FP_RECORD_DB: the bridge runs the recorder itself. No recorder.py is started and nothing asks GET /presence."""
+
+    def test_the_bridge_writes_the_stays_itself(self):
+        b = self.bridge(FP_RECORD_DB=self.dsn, REC_POLL_S="0.5")
+
+        def stays():
+            return self.rows("SELECT c.cam_id FROM sightings s JOIN cameras c ON c.id = s.camera_id UNION ALL "
+                             "SELECT c.cam_id FROM unknown_visits u JOIN cameras c ON c.id = u.camera_id")
+        until(lambda: {c for c, in stays()} == {"gate", "lobby"}, 30)       # the stand-in shows faces at both
+        self.assertIn("FP_RECORD_DB", b.log())
+        self.assertIn("[recorder] connected", b.log())
+
+        def newest():
+            return self.rows("SELECT max(last_seen) FROM (SELECT last_seen FROM sightings UNION ALL "
+                             "SELECT last_seen FROM unknown_visits) t")[0][0]
+        first = newest()
+        until(lambda: newest() > first, 15)                                 # and goes on
+        self.assertGreater(self.rows("SELECT count(*) FROM camera_events")[0][0], 0)
+
+
 class Png(unittest.TestCase):
     @unittest.skipIf(NO_DB and "psycopg" not in sys.modules, "faces.py needs psycopg")
     def test_png(self):

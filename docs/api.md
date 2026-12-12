@@ -25,6 +25,7 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 | `/upload` | POST | Stores a video file on the server, so a session can play it as a camera | JSON with the file's id |
 | `/people` | POST | Adds a person: employee ID, name and a photo of the face | JSON with the person and the face's label |
 | `/presence` | GET | Who is in each camera and zone, second by second | JSON list, one record per camera and zone per second |
+| `/search/people/<id or name>` | GET | Where a person is now and where they were, today or on the days asked for. Needs `FP_SEARCH` ([below](#person-search)) | JSON |
 | `/` | GET | The camera test page | HTML |
 | `/dashboard/` | GET | Operator dashboard (multi-screen UI) | HTML, CSS, JS |
 | `/enroll` | GET | The same page with "Add a person": several faces of one person, stored while the head turns ([service.md](service.md#add-a-person-in-the-browser-enroll)) | HTML |
@@ -36,9 +37,17 @@ The service is `fastpipe/service/bridge.py` with the `fastpipe` pipeline behind 
 ## Person search
 
 `GET /people/<employee-id-or-name>` is served by the [separate read-only search process](recorder.md#person-search)
-at `http://127.0.0.1:8766` by default, not by the camera bridge. Percent-encode the ID or name as one path segment,
+at `http://127.0.0.1:8766` by default. A page in a browser cannot reach that, so the camera bridge passes the same
+request on when it is started with `FP_SEARCH=http://127.0.0.1:8766`: `GET /search/people/<employee-id-or-name>` on
+the bridge gives the search's answer, status and all, and `503` `search_unavailable` when `FP_SEARCH` is not set or
+nothing answers there. Percent-encode the ID or name as one path segment,
 for example `/people/Alex%20Ng`. An exact, case-sensitive employee ID wins. Otherwise, the service looks for a
 case-insensitive substring of the name. It does not pick a person when more than one name matches.
+
+| Query | Meaning |
+|---|---|
+| none | The stays of today |
+| `?day=2026-12-08` | The stays of that day |
 
 Example `200` response:
 
@@ -46,6 +55,7 @@ Example `200` response:
 {
   "person": {"employee_id": "E1001", "name": "Alex Ng"},
   "last_seen": {"cam_id": "north-gate", "zone": "Entrance", "region": 2, "last_seen": "2026-12-07T09:14:30+05:30"},
+  "here_now": true,
   "date": "2026-12-07",
   "time_zone": "Asia/Kolkata",
   "stays": [
@@ -53,18 +63,26 @@ Example `200` response:
       "cam_id": "north-gate", "zone": "Entrance", "region": 2,
       "first_seen": "2026-12-07T09:12:04+05:30", "last_seen": "2026-12-07T09:14:30+05:30"
     }
-  ]
+  ],
+  "has_more": false
 }
 ```
+
+- `here_now` is true when the person was seen in the last 15 seconds (`FP_SEARCH_NOW_S`): then `last_seen` is where
+  the person is. The recorder writes every 5 seconds, so it is a few seconds behind the camera, and stays true for
+  15 seconds after the person left. `last_seen` and `here_now` are about now, whatever day was asked for.
+- `date` is the day the stays are for. `has_more` is true when there were more than 2000 stays and the list was
+  cut.
 
 - `last_seen` describes the latest **recorded** camera and zone, not a guarantee the person is still there.
   It is `null` if the person has never been seen. `zone` is the site's room or area name (`null` if not set);
   `region` is the in-camera zone number (`0` if outside any drawn zone).
-- `stays` is sorted by start time. It includes each stay overlapping today in the database session's time zone
+- `stays` is sorted by start time. It includes each stay overlapping the day in the database session's time zone
   (set by `TZ_SITE` for the supplied Compose database). A stay spanning midnight keeps its stored timestamps,
-  and a stay ending exactly at today's midnight does not count. Both the last-seen view and stays include any
-  saved recording sightings, as well as live sightings. `stays` is `[]` when nothing overlaps today.
-- `400`: invalid search or non-loopback HTTP host. `404`: no person found (`person_not_found`). `409`: name matches
+  and a stay ending exactly at the day's first midnight does not count. Both the last-seen view and stays include any
+  saved recording sightings, as well as live sightings. `stays` is `[]` when nothing overlaps the day.
+- `400`: invalid search or non-loopback HTTP host, or a day that is not a date written `YYYY-MM-DD`
+  (`invalid_date`). `404`: no person found (`person_not_found`). `409`: name matches
   multiple people (`ambiguous_name`); `matches` contains up to 20 names and employee IDs and `has_more` indicates
   whether the list was capped. Retry with an exact ID. `503`: PostgreSQL could not answer (`database_unavailable`).
 

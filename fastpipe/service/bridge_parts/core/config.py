@@ -53,6 +53,11 @@ LABELS = 300                                                        # enroll sto
 FACES_DB = os.environ.get("FP_DB", "")                              # PostgreSQL address: keep the faces there
 FACE_KEY = os.environ.get("FP_FACE_KEY", "")                        # encrypts the stored faces; no key, no storing
 MODEL = REC[:-5] if REC.endswith(".plan") else REC                  # the recogniser a stored face belongs to
+RECORD_DB = os.environ.get("FP_RECORD_DB", "")                      # PostgreSQL address: write who was where there
+SEARCH = os.environ.get("FP_SEARCH", "").rstrip("/")                # the person search, for GET /search/people/...
+if SEARCH and not re.fullmatch(r"https?://[^/?#\s]+", SEARCH):
+    raise SystemExit("FP_SEARCH is the address of the person search and nothing after it, like http://127.0.0.1:8766")
+SEARCH_TIMEOUT_S = 8.0                                              # the search gives a query 5 seconds
 VIDEO_MAX = 16 << 20                                                # a video piece of this size or more is not sent
 # A client with this many messages waiting, or this many bytes, is too slow and is closed. The count is 10 seconds
 # of results from every camera slot the bridge allows, at 30 a second, and never less than 2000.

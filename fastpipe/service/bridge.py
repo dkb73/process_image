@@ -84,6 +84,7 @@ IP camera --RTSP--> fastpipe (the bridge only passes the address on)
                    [{"CamID":"0","ZoneID":"1","Time_stamp":"2026-12-03T10:15:42Z","Users":["Asha"],"Unknown":2},...]
                    ?since=<unix seconds> for every second from then on (default: the newest finished second),
                    ?cam=<CamID> and ?zone=<ZoneID> to filter
+  GET /search/people/<ID or name>   passed on to the person search at FP_SEARCH (bridge_parts/web/search.py)
   GET /healthz     liveness: 200 while the bridge answers. No GPU call
   GET /readyz      readiness: 200 when a session can run (binary, engines, thresholds, GPU, running session), else 503.
                    The JSON body lists every check. The rules are above readiness() in bridge_parts/health/readiness.py.
@@ -109,7 +110,9 @@ FP_GPU_CACHE_S, FP_GPU_TIMEOUT_S, FP_SELFCHECK, FP_SELFCHECK_TIMEOUT_S,
 FP_CAMERAS (the camera list of the standing session), FP_CAMERAS_EDIT (set: clients may change that list and the
 bridge writes the file), FP_RESTART_OK_S (see run_standing, default 60),
 FP_WATCH_STDIN (set: stop when the bridge's own input closes; wsl_run.sh sets it),
-FP_DB and FP_FACE_KEY (keep the faces in PostgreSQL: see "Faces" below).
+FP_DB and FP_FACE_KEY (keep the faces in PostgreSQL: see "Faces" below),
+FP_RECORD_DB (a PostgreSQL address: the bridge runs the recorder itself, bridge_parts/sessions/recording.py),
+FP_SEARCH (the person search's address, like http://127.0.0.1:8766: turns GET /search/people/... on).
 
 Faces:
   fastpipe keeps the faces it was given by enroll in GPU memory and loses them when it exits. With
@@ -142,6 +145,7 @@ from bridge_parts.core.log import log
 from bridge_parts.core.state import current, hub
 from bridge_parts.health.selfcheck import run_selfcheck
 from bridge_parts.sessions.control import stop_session
+from bridge_parts.sessions.recording import start_recording
 from bridge_parts.standing.run import run_standing, standing_session
 from bridge_parts.web.handler import Handler
 
@@ -170,6 +174,7 @@ def main():
         state.faces = Faces(FACES_DB, FACE_KEY, MODEL, log, faces_loaded)
         log(f"faces are kept in PostgreSQL for the recogniser {MODEL}" if FACE_KEY else
             "FP_DB is set and FP_FACE_KEY is not: faces are not kept")
+    start_recording()           # FP_RECORD_DB: the recorder, in a thread of the bridge. Nothing when it is not set
     if STANDING:
         # the standing session exists from here on, so a client always finds one; run_standing starts fastpipe
         state.session = s = standing_session(cameras)
