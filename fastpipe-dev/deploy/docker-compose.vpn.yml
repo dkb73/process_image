@@ -1,0 +1,17 @@
+# Host network so the container uses the VM's snwl_ssltunnel routes.
+# Docker's default bridge NATs outbound traffic and often drops packets that should enter a VPN tunnel.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d
+#
+# Do not use this until NetExtender is connected on the host. Do not apply it to the VM that is already running
+# until that cutover is intentional.
+# Merge rules, including !reset: https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/
+
+services:
+  fastpipe:
+    network_mode: host
+    ports: !reset []
+    environment:
+      # Host network ignores ports:. 0.0.0.0 is required for a browser on the public IP.
+      # The bridge has no login. GCP firewall must allow TCP 8765 only from ssh_allowed_cidr.
+      FP_HOST: 0.0.0.0

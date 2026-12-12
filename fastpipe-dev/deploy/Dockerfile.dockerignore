@@ -5,20 +5,32 @@
 # Send nothing but the files the Dockerfile copies. This keeps out the documents and results in the project root,
 # local settings (fastpipe-dev/live/local.env and the ssh host key beside it) and any model files.
 *
+!fastpipe
 !fastpipe/CMakeLists.txt
 !fastpipe/src
+!fastpipe/src/**
+!fastpipe/setup
 !fastpipe/setup/build_engines.sh
+!fastpipe/service
 !fastpipe/service/bridge.py
 !fastpipe/service/presence.py
 !fastpipe/service/faces.py
 !fastpipe/service/enroll_photo.py
 !fastpipe/service/index.html
 !fastpipe/service/bridge_parts
+!fastpipe/service/bridge_parts/**
 !fastpipe/service/presence_parts
+!fastpipe/service/presence_parts/**
 !fastpipe/service/faces_parts
+!fastpipe/service/faces_parts/**
 !fastpipe/service/enroll_photo_parts
+!fastpipe/service/enroll_photo_parts/**
 !fastpipe/service/dashboard
+!fastpipe/service/dashboard/**
 !fastpipe/recorder
-**/__pycache__
+!fastpipe/recorder/**
+!fastpipe-dev
+!fastpipe-dev/deploy
 !fastpipe-dev/deploy/entrypoint.sh
 !fastpipe-dev/deploy/healthcheck.py
+**/__pycache__

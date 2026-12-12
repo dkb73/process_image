@@ -1747,6 +1747,12 @@ class Parts(unittest.TestCase):
         self.assertIn("camera 1", str(e.exception))
         self.assertNotIn(SECRET, str(e.exception))
 
+    def test_rtsp_password_with_at_is_encoded_once(self):
+        raw = "rtsp://cctv1:pass@word@192.168.31.21:554/Streaming/Channels/101"
+        encoded = "rtsp://cctv1:pass%40word@192.168.31.21:554/Streaming/Channels/101"
+        self.assertEqual(check_cameras([{"url": raw}])[0]["url"], encoded)
+        self.assertEqual(check_cameras([{"url": encoded}])[0]["url"], encoded)
+
     def test_zone_defs(self):
         self.assertEqual(zone_defs([{"id": 3, "name": " A ", "pts": [[-1, 0], [2, 0.123456789], [1, 1]]},
                                            {"id": 4, "pts": [[0, 0], [1, 1]]}]),

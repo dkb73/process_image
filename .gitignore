@@ -8,6 +8,16 @@ __pycache__/
 
 # never in this repository: your own settings, model files, pictures and clips (they can show faces)
 .env
+vpn_rtsp_test/terraform/.terraform/
+vpn_rtsp_test/terraform/*.tfstate
+vpn_rtsp_test/terraform/*.tfstate.*
+vpn_rtsp_test/terraform/terraform.tfvars
+vpn_rtsp_test/.env
+terraform_draft/terraform/.terraform/
+terraform_draft/terraform/*.tfstate
+terraform_draft/terraform/*.tfstate.*
+terraform_draft/terraform/*.tfvars
+terraform_draft/*.tfstate
 *.onnx
 # the one model file that is here: the detector, with its licence beside it (the owner's decision, December 2026)
 !fastpipe-dev/models/det_r384.onnx
