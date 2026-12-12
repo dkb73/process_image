@@ -17,6 +17,8 @@
 !fastpipe/service/presence_parts
 !fastpipe/service/faces_parts
 !fastpipe/service/enroll_photo_parts
+!fastpipe/service/dashboard
+!fastpipe/recorder
 **/__pycache__
 !fastpipe-dev/deploy/entrypoint.sh
 !fastpipe-dev/deploy/healthcheck.py

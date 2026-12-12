@@ -15,6 +15,7 @@ RealVideo, which needs ffmpeg and is skipped without it.
 import base64
 import glob
 import http.client
+import http.server
 import json
 import os
 import shutil
@@ -188,6 +189,13 @@ class Viewer(rtsp_session.WS):
         self.s.close()
 
 
+def free_port():
+    """A port of this machine nothing listens on."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Bridge:
     """bridge.py as a process on a free port, with the fake pipeline behind it and folders of its own."""
 
@@ -208,9 +216,7 @@ class Bridge:
                            ("rec_edgeface_s_fp16.thr", "match_thr 0.58\nunknown_thr 0.38\n")):
             with open(os.path.join(self.dir, "engines", name), "w") as f:
                 f.write(text)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         e = {k: v for k, v in os.environ.items() if not k.startswith(("FP_", "FAKE_"))}
         e.update(FP_PORT=str(self.port), FP_HOST="127.0.0.1", FP_BIN=fake, FP_ENGINES=os.path.join(self.dir, "engines"),
                  FP_PIPES=self.pipes, FP_CLIPS=self.dir, FP_GPU_TIMEOUT_S="2", FAKE_CTL_LOG=self.ctl,
@@ -1551,6 +1557,74 @@ class NoUploadsWhenStanding(unittest.TestCase):
         self.assertIn("rtsp://", str(e.exception))
         self.assertIn("camera 1", str(e.exception))
         self.assertNotIn(SECRET, str(e.exception))
+
+
+class Search(unittest.TestCase):
+    """GET /search/people/...: passed on to the person search at FP_SEARCH. Here that is a stand-in which answers
+    with what it was asked."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.asked = asked = []
+
+        class PersonSearch(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                asked.append((self.path, self.headers.get("Host")))
+                status = {"/people/nobody": 404, "/people/two": 409}.get(self.path.split("?")[0], 200)
+                body = b"<html>" if self.path == "/people/broken" else json.dumps({"asked": self.path}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        cls.search = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PersonSearch)
+        threading.Thread(target=cls.search.serve_forever, daemon=True).start()
+        cls.there = f"127.0.0.1:{cls.search.server_port}"
+        cls.b = Bridge(env={"FP_SEARCH": f"http://{cls.there}/"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.close()
+        cls.search.shutdown()
+        cls.search.server_close()
+
+    def test_passed_on_as_it_came_and_answered_as_the_search_answered(self):
+        asked = "/people/Asha%20Rao?day=2026-12-05&x=1"
+        self.assertEqual(self.b.get("/search" + asked), (200, {"asked": asked}))
+        self.assertEqual(self.asked[-1], (asked, self.there))       # the search answers its own address only
+        self.assertEqual(self.b.get("/search/people/nobody"), (404, {"asked": "/people/nobody"}))
+        self.assertEqual(self.b.get("/search/people/two"), (409, {"asked": "/people/two"}))
+
+    def test_only_a_person_search_is_passed_on(self):
+        before = len(self.asked)
+        for path in ("/search/people/", "/search/people/a/b", "/search/other", "/search/people/a?day=<x>",
+                     "/search//evil.example/people/a", "/search/people/a%2F..%2Fb/c"):
+            with self.subTest(path=path):
+                self.assertEqual(self.b.get(path), (400, {"error": "invalid_search"}))
+        self.assertEqual(len(self.asked), before)
+
+    def test_unavailable(self):
+        gone = {"error": "search_unavailable"}
+        self.assertEqual(self.b.get("/search/people/broken"), (503, gone))     # an answer that is not JSON
+        for env in ({}, {"FP_SEARCH": f"http://127.0.0.1:{free_port()}"}):        # not set; nothing listens there
+            b = Bridge(env=env)
+            try:
+                self.assertEqual(b.get("/search/people/E1"), (503, gone))
+                self.assertNotIn("E1", b.log())
+            finally:
+                b.close()
+
+    def test_an_address_with_a_path_is_refused_at_start(self):
+        b = Bridge(env={"FP_SEARCH": "http://127.0.0.1:8766/people"}, wait=False)
+        try:
+            self.assertNotEqual(b.proc.wait(15), 0)
+            self.assertIn("FP_SEARCH", b.log())
+        finally:
+            b.close()
 
 
 class Parts(unittest.TestCase):

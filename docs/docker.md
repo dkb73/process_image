@@ -249,6 +249,7 @@ service runs as. The format and what clients may then do are in
   folders that hold the parts of the service's Python files; since 11 December 2026 the `dashboard/` folder, in an
   image that was not built yet), `entrypoint.sh` and
   (added 8 December 2026 for `POST /people`) `enroll_photo.py`, the `ffmpeg` program and `python3-psycopg`,
+  (added 11 December 2026) `/opt/fastpipe/recorder/` with the recorder, the person search and the migrations,
   `healthcheck.py`. No compiler, no headers, no models, no engines.
   The sizes are from before those three were added and were not measured again. Of the 662 MB, 225 MB is Python, `tini` and FFmpeg's libraries, 162 MB the CUDA base, 88 MB Ubuntu, and 1 MB the
   pipeline.

@@ -13,6 +13,7 @@ sessions/   session.py    Session: one run of fastpipe, and what it knows
             video.py      a camera's video on its way to the clients
             enroll.py     faces and names: enroll, forget, the faces kept in the database
             photo.py      a face from a photo, stored through a slot no client sees
+            recording.py  FP_RECORD_DB: the recorder, run by the bridge itself
             slots.py      a slot's camera and zones
             control.py    ending the session; the "session" event
 standing/   run.py        the standing session (FP_CAMERAS): started by the bridge, started again when it exits
@@ -26,6 +27,7 @@ web/        handler.py    the HTTP handler, made of the routes below
             pages.py      GET: the page, the dashboard, /clips, /config, /presence, the probes
             posts.py      POST /upload
             people.py     POST /people
+            search.py     GET /search/people/...: passed on to the person search (FP_SEARCH)
             ws_route.py   GET /ws: one client, from connect to disconnect
             websocket.py  the WebSocket protocol on a connection
             client.py     one client and its send queue

@@ -3,7 +3,6 @@
 import { VideoPlayer } from './fp-video.js';
 import { DeviceCamera, deviceCameraProblem, listDeviceCameras } from './device-camera.js';
 
-const REPORTING_API = false;
 const DEVICE_CAM_ID = 'device-camera';      // the name of this device's camera in the session and in GET /presence
 const SLOTS = 8;                            // camera slots of a session this page starts
 const DEVICE_SLOT = 0;                      // the slot kept for this device's camera; the others take IP cameras and clips
@@ -22,8 +21,11 @@ function toast(msg, ms = 3500) {
   toast._h = setTimeout(() => t.classList.remove('show'), ms);
 }
 
+const CLOCK = { hour: '2-digit', minute: '2-digit', second: '2-digit' };
+
+// The zone times are shown in: fp_site_tz when someone set it, else this browser's own.
 function siteTz() {
-  return localStorage.getItem('fp_site_tz') || 'UTC';
+  return localStorage.getItem('fp_site_tz') || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }
 
 function fmtTime(isoOrDate, opts = {}) {
@@ -341,7 +343,6 @@ class Hub {
     const list = zones.map((z) => ({ id: z.id, name: z.name, pts: z.pts }));
     this._own({ op: 'zones', cam, zones: list });
     this.zones[String(cam)] = list;     // with a camera list the service's "zones_set" says the same to every viewer
-    reportControls?.update(reportPolygons());
     this.emit();
   }
 
@@ -350,7 +351,6 @@ class Hub {
     this.cameras = m.cameras || [];
     this.zones = m.zones || {};
     this.names = new Map(Object.entries(m.names || {}).map(([k, v]) => [String(k), v]));
-    reportControls?.update(reportPolygons());
     this.syncVideoWants();
     this.emit();
   }
@@ -374,7 +374,6 @@ class Hub {
   _zonesSet(m) {
     const key = String(m.cam);
     this.zones[key] = m.zones || [];
-    reportControls?.update(reportPolygons());
     this.emit();
   }
 
@@ -515,7 +514,7 @@ function releasePlayers(keep = new Set()) {
 
 function liveBlockHtml() {
   const s = hub.liveSample;
-  const ts = s.known !== null ? fmtTime(new Date(s.at * 1000), { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+  const ts = s.known !== null ? fmtTime(new Date(s.at * 1000), CLOCK) : '';
   const missing = '<abbr title="No data" aria-label="No data">—</abbr>';
   const known = s.known ?? missing;
   const unk = s.unknown ?? missing;
@@ -529,16 +528,176 @@ function liveBlockHtml() {
     </dl>`;
 }
 
-function reportPolygons() {
-  return hub.cameras.flatMap(c => hub.zonesForCam(c.cam).map(z => ({
-    value: `${c.cam}:${z.id}`, label: `${hub.camLabel(c)} / ${z.name || 'Zone ' + z.id}`,
-  })));
+// ---------- person search: GET /search/people/<term> answers with one person's stays, or says why it cannot
+const REFRESH_MS = 10000;       // a report of now is asked for again this often, so that "Here now" stays true
+let stopReport = () => {};      // ends the report on screen: its request in flight and its refresh
+
+const reportNote = (html) => `<p class="report-note">${html}</p>`;
+const reportDown = (why) => `${reportNote(`Reporting unavailable. ${why}`)}<button type="button" class="report-retry">Retry</button>`;
+const reportUnusable = (r) => reportDown(`The service’s answer could not be used (HTTP ${r.status}).`);
+const headRow = (names) => `<thead><tr>${names.map((n) => `<th scope="col">${n}</th>`).join('')}</tr></thead>`;
+const bodyRow = (cells) => `<tr>${cells.map((c) => `<td>${c}</td>`).join('')}</tr>`;
+// A person's page, for the day shown ("YYYY-MM-DD") or for now (no day)
+const personHref = (id, day) => `#/people/${esc(encodeURIComponent(id))}${day ? `/${day}` : ''}`;
+const isDay = (text) => /^\d{4}-\d{2}-\d{2}$/.test(text) && !Number.isNaN(Date.parse(text));
+// "5 Dec 2026" for the day "2026-12-05": a day of the service's calendar, written as it is
+const DAY = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+const fmtDay = (day) => DAY.format(new Date(day));
+
+function fmtDur(ms) {
+  const s = Math.round(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h ? `${h} h ${m} min` : m ? `${m} min ${s % 60} s` : `${s} s`;
 }
 
-function reportingTable(kind) {
-  if (REPORTING_API) return '<div class="empty-state">Loading…</div>';
-  return `<p class="report-note">Reporting unavailable. Historical ${kind} records aren’t connected to this dashboard.</p>`;
+function fmtAgo(then) {
+  const s = Math.max(0, (Date.now() - then) / 1000);
+  const [n, unit] = s < 3600 ? [s / 60, 'minute'] : s < 86400 ? [s / 3600, 'hour'] : [s / 86400, 'day'];
+  return n < 1 ? 'less than a minute ago' : new Intl.RelativeTimeFormat('en').format(-Math.floor(n), unit);
 }
+
+// Where a sighting `s` was. `region` is the number of the zone drawn in the camera's picture (0: none), and `zone`
+// the room, when the service names one.
+const roomText = (s) => (s.zone != null ? ` (${esc(s.zone)})` : '');
+const zoneCell = (s) => (s.region ? `Zone ${esc(s.region)}` : '<abbr title="No drawn zone">—</abbr>') + roomText(s);
+const placeText = (s) => `camera ${esc(s.cam_id)}${s.region ? `, zone ${esc(s.region)}` : ''}${roomText(s)}`;
+
+// The zone a report's times are shown in: the one the search counts its days in, so that a day's stays fall
+// inside that day. This browser's zone when the answer names none, or one the browser does not know.
+function reportTz(d) {
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: d.time_zone });
+    return d.time_zone || siteTz();
+  } catch (e) {
+    return siteTz();
+  }
+}
+
+// Where a person is now, or was seen last. No history.
+function seenHtml(d, tz) {
+  const seen = d.last_seen;
+  let status = 'Never seen';
+  if (seen && d.here_now) status = `Here now: ${placeText(seen)}`;
+  else if (seen) {
+    const at = new Date(seen.last_seen);
+    const when = fmtTime(at, { dateStyle: 'medium', timeStyle: 'long', timeZone: tz });
+    status = `Last seen: ${placeText(seen)}, ${esc(when)} (${fmtAgo(at)})`;
+  }
+  return `<p><strong>${status}</strong></p>
+    ${reportNote('For where this person was during a day, pick the day with the Now button.')}`;
+}
+
+// The stays of the day that was asked for
+function staysHtml(d, tz) {
+  const day = esc(fmtDay(d.date));
+  if (!d.stays?.length) return `<h4>${day}</h4>${reportNote(`No stays recorded on ${day} (${esc(tz)} time).`)}`;
+  const clock = new Intl.DateTimeFormat(undefined, { ...CLOCK, timeZone: tz });     // one for the whole table
+  let total = 0;
+  let counted = 0;      // the time up to which `total` has counted
+  const rows = d.stays.map((s) => {
+    const from = new Date(s.first_seen);
+    const to = new Date(s.last_seen);
+    total += Math.max(0, to - Math.max(from, counted));     // oldest first: time two cameras both saw counts once
+    counted = Math.max(counted, to);
+    return bodyRow([esc(s.cam_id), zoneCell(s), esc(clock.format(from)), esc(clock.format(to)), fmtDur(to - from)]);
+  });
+  return `<h4>${day}</h4>
+    <table class="data"><caption>Stays on ${day}. Times in ${esc(tz)}.</caption>
+      ${headRow(['Camera', 'Zone', 'From', 'To', 'Duration'])}
+      <tbody>${rows.join('')}</tbody></table>
+    <p>Estimated time spent: <strong>${fmtDur(total)}</strong></p>
+    ${d.has_more ? reportNote(`Only the first ${rows.length} stays are shown, and the total counts only these.`) : ''}`;
+}
+
+// One person, for now (`day` null) or for a day. `detail`: on the person's own page, which needs no link to itself.
+function personHtml(d, day, detail) {
+  const p = d.person;
+  const tz = reportTz(d);
+  return `<h3>${esc(p.name || p.employee_id)}</h3>
+    <p class="muted">Employee ID ${esc(p.employee_id)}</p>
+    ${day ? staysHtml(d, tz) : seenHtml(d, tz)}
+    ${detail ? '' : `<p><a class="link" href="${personHref(p.employee_id, day)}">Open this person’s page</a></p>`}`;
+}
+
+function matchesHtml(b, term, day) {
+  const rows = b.matches.map((m) => bodyRow([
+    `<a class="link" href="${personHref(m.employee_id, day)}">${esc(m.name || m.employee_id)}</a>`,
+    esc(m.employee_id),
+  ]));
+  return `<table class="data"><caption>Several people match “${esc(term)}”. Choose one.</caption>
+    ${headRow(['Name', 'Employee ID'])}
+    <tbody>${rows.join('')}</tbody></table>
+    ${b.has_more ? reportNote('More people match than are listed. Type more of the name, or the employee ID.') : ''}`;
+}
+
+// What the search answered, as HTML: `r` is the response and `b` its JSON (null when it was not JSON)
+function answerHtml(r, b, term, day, detail) {
+  const err = b?.error;
+  if (r.ok && b?.person) return personHtml(b, day, detail);
+  if (b?.matches) return matchesHtml(b, term, day);
+  if (err === 'person_not_found') {
+    return reportNote(`No person matches “${esc(term)}”. Check the spelling, or search by employee ID.`);
+  }
+  if (err === 'invalid_date') return reportNote('That day cannot be searched. Pick another one.');
+  if (r.status === 400) return reportNote('That search cannot be used. Type a name or an employee ID.');
+  if (err === 'search_unavailable') return reportDown('Person search is not connected to this service.');
+  if (err === 'database_unavailable') return reportDown('The history database did not answer.');
+  return reportUnusable(r);
+}
+
+// The report for what is searched, `f` = { employee, date }, in `host`: under the form on Home, and on a person's
+// page (`detail`), where both come from the address. No date is now.
+function showReport(host, f, detail = false) {
+  stopReport();
+  const ctl = new AbortController();
+  let timer = 0;
+  stopReport = () => { ctl.abort(); clearTimeout(timer); };
+  let shown = null;
+  // The keyboard stays where it was: on the first control of the new content, or on the report itself. A refresh
+  // that still shows the person (`quiet`) is not read out, or a screen reader would say the whole report again
+  // every few seconds.
+  const put = (html, quiet) => {
+    if (html === shown) return;
+    shown = html;
+    const el = document.activeElement;
+    const had = el !== host && host.contains(el);
+    host.setAttribute('aria-live', quiet ? 'off' : 'polite');
+    host.innerHTML = html;
+    if (had) ($('a, button', host) || host).focus({ preventScroll: true });
+  };
+  let term = String(f.employee || '').trim();
+  if (!term) return put(reportNote('Type a name or an employee ID, then press Enter.'));
+  const day = isDay(f.date) ? f.date : null;
+  const load = async (quiet) => {
+    if (!quiet) put(reportNote('Searching…'));
+    let html = reportDown('The service did not answer.');
+    let live = false;       // a person is shown for now: asked for again after REFRESH_MS
+    try {
+      const url = `/search/people/${encodeURIComponent(term)}${day ? `?day=${day}` : ''}`;
+      const r = await fetch(url, { signal: ctl.signal });
+      html = reportUnusable(r);       // stays when the answer cannot be read or shown
+      const b = await r.json().catch(() => null);
+      html = answerHtml(r, b, term, day, detail);
+      if (r.ok && b?.person) {
+        term = b.person.employee_id;        // a refresh asks for the person shown, not for the name typed
+        live = !day;
+      }
+    } catch (e) { /* `html` says what went wrong */ }
+    if (ctl.signal.aborted) return;       // the operator asked for something else meanwhile
+    put(html, quiet && live);
+    const retry = $('.report-retry', host);
+    if (retry) retry.onclick = () => load();
+    if (live) timer = setTimeout(refresh, REFRESH_MS);
+  };
+  const refresh = () => {
+    if (document.hidden) timer = setTimeout(refresh, REFRESH_MS);      // nobody is looking: ask later
+    else load(true);
+  };
+  load();
+}
+
+const REPORT_HOST = '<section class="report" aria-label="Report results" aria-live="polite" tabindex="-1"></section>';
 
 function viewHome(main, title) {
   title.textContent = 'Overview';
@@ -550,11 +709,27 @@ function viewHome(main, title) {
       <section id="live-snapshot">${liveBlockHtml()}</section>
       <a class="link" href="#/cameras">View live cameras</a>
     </section>
-    <section id="report-controls" aria-label="Search reports">Loading report controls…</section>`;
+    <section id="report-controls" aria-label="Search reports">Loading report controls…</section>
+    ${REPORT_HOST}`;
   const host = $('#report-controls', main);
+  const results = $('.report', main);
   import('./report-controls.js').then(({ mountReportControls }) => {
-    if (host.isConnected) reportControls = mountReportControls(host, todayLocal(), reportPolygons());
+    if (!host.isConnected) return;
+    const onApply = (f) => showReport(results, f);
+    reportControls = mountReportControls(host, { today: todayLocal(), fmtDay, isDay, onApply });
   }).catch(() => { host.textContent = 'Report controls could not load. Refresh the page to retry.'; });
+}
+
+// #/people/<employee ID>, or #/people/<employee ID>/<day>
+function viewPerson(main, title, part, day) {
+  title.textContent = 'Person detail';
+  main.innerHTML = `<p><a class="link" href="#/">Back to search</a></p>
+    <div class="panel">${REPORT_HOST}
+    <h3 style="margin-top:16px">Registered photos</h3>
+    <div class="photos"><div class="photo-slot">Photo API unavailable</div></div></div>`;
+  let id = part;
+  try { id = decodeURIComponent(part); } catch (e) { /* not an encoded ID: ask for it as it is */ }
+  showReport($('.report', main), { employee: id, date: day }, true);
 }
 
 const badgeClass = (c) => (c.state === 'online' ? 'ok' : c.state === 'offline' ? 'bad' : 'warn');
@@ -1294,6 +1469,7 @@ function render() {
   for (const fn of cleanups.splice(0)) fn();
   reportControls?.unmount();
   reportControls = null;
+  stopReport();               // after the form is gone: its last word can be a search
   route = parseRoute();
   paintNav();
   setStatus();
@@ -1308,14 +1484,8 @@ function render() {
   else if (seg === 'configure') viewConfigure(main, title);
   else if (seg === 'register') viewRegister(main, title);
   else if (seg === 'uploads') viewUploads(main, title);
-  else if (seg === 'people') {
-    title.textContent = 'Person detail';
-    main.innerHTML = `<p><a class="link" href="#/">Back to search</a></p>
-      <div class="panel"><h3>${decodeURIComponent(p[1] || '')}</h3>
-      ${reportingTable('person detail')}
-      <h3 style="margin-top:16px">Registered photos</h3>
-      <div class="photos"><div class="photo-slot">Photo API unavailable</div></div></div>`;
-  } else {
+  else if (seg === 'people' && p[1]) viewPerson(main, title, p[1], p[2]);
+  else {
     title.textContent = 'Not found';
     main.innerHTML = '<div class="empty-state"><a class="link" href="#/">Go home</a></div>';
   }

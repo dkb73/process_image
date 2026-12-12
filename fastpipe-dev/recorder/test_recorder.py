@@ -9,6 +9,7 @@ run: REC_DB=postgresql://postgres:postgres@127.0.0.1:5432/fastpipe python3 test_
 """
 import os
 import sys
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -29,6 +30,25 @@ def rec(sec, cam="gate", zone="0", users=(), unknown=0):
 
 def at(sec):
     return datetime.fromtimestamp(T0 + sec, timezone.utc)
+
+
+class FoldTest(unittest.TestCase):
+    """recorder.fold: no database."""
+
+    def test_a_batch_is_one_piece_per_person_and_place(self):
+        batch = [rec(s, users=["E1", "E2"], unknown=1 + s % 2) for s in range(5)] + [rec(30, users=["E1"]), {"x": 1}]
+        known, unknown, newest = recorder.fold(batch, timedelta(seconds=10))
+        self.assertEqual(sorted(known), [("E1", "gate", 0, at(0), at(4)), ("E1", "gate", 0, at(30), at(30)),
+                                         ("E2", "gate", 0, at(0), at(4))])
+        self.assertEqual(unknown, [("gate", 0, at(0), at(4), 2)])
+        self.assertEqual(newest, at(30))
+        self.assertEqual(recorder.fold([], timedelta(seconds=10)), ([], [], None))
+
+    def test_the_gap_is_counted_from_the_end_of_the_second_before(self):
+        def pieces(*secs):
+            return len(recorder.fold([rec(s, users=["E1"]) for s in secs], timedelta(seconds=10))[0])
+        self.assertEqual(pieces(0, 11), 1)      # the stay ends at second 1; second 11 starts 10 s after that
+        self.assertEqual(pieces(0, 12), 2)
 
 
 class RecorderTest(unittest.TestCase):
@@ -126,6 +146,47 @@ class RecorderTest(unittest.TestCase):
         self.conn.execute("DELETE FROM recordings")
         self.assertEqual(self.stays(), [("E1", 0, 1)])
         self.assertEqual(self.rows("SELECT count(*) FROM unknown_visits"), [(0,)])
+
+    def test_one_batch_or_second_by_second_gives_the_same_rows(self):
+        batch = ([rec(s, users=["E1", "E2"], unknown=s % 3) for s in range(6)] + [rec(6), rec(17, users=["E1"]),
+                 rec(18, cam="lobby", zone="2", users=["E1"], unknown=4), rec(40, users=["E2"], unknown=1)])
+        seen = ("SELECT 's', p.employee_id, c.cam_id, s.region, s.first_seen, s.last_seen, 0 FROM sightings s "
+                "JOIN people p ON p.id = s.person_id JOIN cameras c ON c.id = s.camera_id UNION ALL "
+                "SELECT 'u', '', c.cam_id, u.region, u.first_seen, u.last_seen, u.faces FROM unknown_visits u "
+                "JOIN cameras c ON c.id = u.camera_id ORDER BY 1, 2, 3, 4, 5")
+        self.r.store(batch)
+        together = self.rows(seen)
+        self.conn.execute("TRUNCATE sightings, unknown_visits")
+        for r in batch:
+            self.r.store([r])
+        self.assertEqual(self.rows(seen), together)
+        self.assertEqual(len([r for r in together if r[0] == "s"]), 5)
+
+    def test_run_records_until_it_is_told_to_stop(self):
+        asked, stop = [], threading.Event()
+
+        def read(since):
+            asked.append(since)
+            if len(asked) == 1:
+                return [rec(0, users=["E1"]), rec(1, users=["E1"])]
+            if len(asked) == 2:
+                raise OSError("the bridge is away")         # said, and tried again: the next read carries on
+            stop.set()
+            return [rec(2, users=["E1"])]
+
+        self.conn.commit()
+        said = []
+        stop.wait = lambda seconds: None                    # no waiting between the reads
+        t = threading.Thread(target=recorder.run, args=(
+            psycopg.conninfo.make_conninfo(DB, options=f"-c search_path={self.schema}"), read,
+            lambda: [{"id": "gate", "state": "online"}], 10, 0.01, stop, said.append))
+        t.start()
+        t.join(20)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(asked, [0, T0 + 2, T0 + 2])
+        self.assertIn("the bridge is away", said[1])
+        self.assertEqual(self.stays(), [("E1", 0, 3)])
+        self.assertEqual(self.rows("SELECT state FROM camera_events"), [("online",)])
 
     # ------------------------------------------------------------------------------------------ camera states
     def test_camera_events_only_on_a_change(self):
